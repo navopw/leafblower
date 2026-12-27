@@ -1,0 +1,300 @@
+/// The scan result: one flat array of nodes.
+///
+/// Two rules turn every whole-tree pass into a single loop: a folder's children are next to each
+/// other, and a child always comes after its parent. Backwards visits children first, forwards
+/// parents first.
+namespace leafblower.tree
+
+pub const ROOT: u32 = 0
+
+pub const DIR: u16 = 1
+pub const SYMLINK: u16 = 2
+/// Socket, pipe or device.
+pub const SPECIAL: u16 = 4
+/// This entry itself could not be read.
+pub const UNREADABLE: u16 = 8
+/// This entry, or something inside it, could not be read.
+pub const INCOMPLETE: u16 = 16
+/// Another volume: listed but not entered.
+pub const MOUNT: u16 = 32
+/// Only in the cloud, takes no local space.
+pub const CLOUD: u16 = 64
+/// Has hard links or clones. Its bytes are counted once, on the oldest copy.
+pub const SHARED: u16 = 128
+/// Top of a folder that a tool can make again.
+pub const REBUILDABLE: u16 = 256
+/// Moved to the Trash since the scan.
+pub const REMOVED: u16 = 512
+/// A kind, in the bits above the flags.
+const KIND_SHIFT: u16 = 13
+
+@derive(Copy)
+pub struct Node {
+    /// Bytes on disk, with everything inside.
+    pub size: u64 = 0
+    pub ino: u64 = 0
+    pub mtime_ns: i64 = 0
+    pub parent: u32 = 0
+    pub first: u32 = 0
+    pub count: u32 = 0
+    /// Files and folders inside, at any depth.
+    pub items: u32 = 0
+    pub name_at: u32 = 0
+    pub name_len: u16 = 0
+    pub bits: u16 = 0
+}
+
+pub fn Node.has(n: Node, flag: u16) -> bool { (n.bits & flag) != 0 }
+pub fn Node.is_dir(n: Node) -> bool { (n.bits & DIR) != 0 }
+/// For a folder, the kind of the biggest thing in it.
+pub fn Node.kind(n: Node) -> leafblower.kind.Kind { leafblower.kind.from_index((n.bits >> KIND_SHIFT).to_u64()) }
+pub fn kind_bits(k: leafblower.kind.Kind) -> u16 { k.index().to_u16() << KIND_SHIFT }
+
+pub struct Tree {
+    /// Absolute, without links.
+    pub root_path: str = ""
+    pub dev: u32 = 0
+    pub nodes: Vec<Node> = []
+    pub names: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+pub fn Tree.len(t: Tree) -> u64 { t.nodes.len() }
+pub fn Tree.is_empty(t: Tree) -> bool { t.nodes.is_empty() }
+pub fn Tree.node(t: Tree, id: u32) -> Node { t.nodes[id.to_u64()] }
+
+pub fn Tree.name_bytes(t: Tree, id: u32) -> [u8] {
+    let n = t.nodes[id.to_u64()]
+    let from = n.name_at.to_u64()
+    t.names.view_range(from, from + n.name_len.to_u64())
+}
+
+/// For showing. File names can hold any bytes, so never build a path from this.
+pub fn Tree.name(t: Tree, id: u32) -> str {
+    if id == ROOT && t.root_path == "/" { return "/" }
+    std.text.from_utf8_lossy(t.name_bytes(id))
+}
+
+/// Ids from the root down to `id`, both included.
+pub fn Tree.ancestry(t: Tree, id: u32) -> Vec<u32> {
+    let chain: Vec<u32> = [id]
+    let at = id
+    while at != ROOT {
+        at = t.nodes[at.to_u64()].parent
+        chain.push(at)
+    }
+    chain.reverse()
+    chain
+}
+
+/// The exact bytes of the path, with no NUL at the end.
+pub fn Tree.path(t: Tree, id: u32) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str(if t.root_path == "/" { "" } else { t.root_path })
+    let chain = t.ancestry(id)
+    for i in 1..chain.len() {
+        out.push_byte('/')
+        out.push_bytes(t.name_bytes(chain[i]))
+    }
+    if out.is_empty() { out.push_byte('/') }
+    out.into_vec()
+}
+
+pub fn Tree.is_inside(t: Tree, id: u32, folder: u32) -> bool {
+    let at = id
+    // A child always has a higher id than its parent.
+    while at > folder { at = t.nodes[at.to_u64()].parent }
+    at == folder
+}
+
+/// Children that are still there, biggest first; only those of at least `least` bytes.
+pub fn Tree.children_by_size(t: Tree, folder: u32, least: u64) -> Vec<u32> {
+    let n = t.node(folder)
+    let out: Vec<u32> = []
+    for id in n.first..n.first + n.count {
+        let c = t.nodes[id.to_u64()]
+        if c.size >= least && (c.bits & REMOVED) == 0 { out.push(id) }
+    }
+    sort_by_size(t, mut out)
+    out
+}
+
+pub fn sort_by_size(t: Tree, mut ids: Vec<u32>) {
+    ids.sort_by { a, b =>
+        let (x, y) = (t.nodes[a.to_u64()].size, t.nodes[b.to_u64()].size)
+        if x == y { a.cmp(b) } else { y.cmp(x) }
+    }
+}
+
+/// Fills in what is known only once every entry is there: sizes, counts and kinds of folders.
+pub fn Tree.finish(mut t: Tree) {
+    let biggest: Vec<u64> = Vec.filled<u64>(t.nodes.len(), 0)
+    let i = t.nodes.len()
+    while i > 1 {
+        i -= 1
+        let n = t.nodes[i]
+        let p = n.parent.to_u64()
+        t.nodes[p].size += n.size
+        t.nodes[p].items += n.items + 1
+        t.nodes[p].bits |= n.bits & INCOMPLETE
+        if n.size > biggest[p] {
+            biggest[p] = n.size
+            t.nodes[p].bits = (t.nodes[p].bits & ((1 << KIND_SHIFT) - 1)) | (n.bits & ~((1 << KIND_SHIFT) - 1))
+        }
+    }
+}
+
+/// Takes an item out of the totals. It stays in the array so `restore` can bring it back.
+pub fn Tree.remove(mut t: Tree, id: u32) {
+    if id == ROOT || t.node(id).has(REMOVED) { return }
+    t.nodes[id.to_u64()].bits |= REMOVED
+    t.shift(id, false)
+}
+
+pub fn Tree.restore(mut t: Tree, id: u32) {
+    if !t.node(id).has(REMOVED) { return }
+    t.nodes[id.to_u64()].bits &= ~REMOVED
+    t.shift(id, true)
+}
+
+priv fn Tree.shift(mut t: Tree, id: u32, add: bool) {
+    let n = t.node(id)
+    let at = id.to_u64()
+    while at != 0 {
+        at = t.nodes[at].parent.to_u64()
+        if add {
+            t.nodes[at].size += n.size
+            t.nodes[at].items += n.items + 1
+        } else {
+            t.nodes[at].size -= n.size
+            t.nodes[at].items -= n.items + 1
+        }
+        // What is above a removed folder no longer counts it.
+        if t.nodes[at].has(REMOVED) { return }
+    }
+}
+
+/// Whether the item, and every folder around it, is still in place.
+pub fn Tree.exists(t: Tree, id: u32) -> bool {
+    if id.to_u64() >= t.nodes.len() { return false }
+    let at = id
+    while at != ROOT {
+        let n = t.nodes[at.to_u64()]
+        if n.has(REMOVED) { return false }
+        at = n.parent
+    }
+    true
+}
+
+/// What the side panel says about a folder, gathered in one walk.
+pub struct Insight {
+    pub folder: u32 = 0
+    pub bytes: [u64; 7] = [0; 7]
+    pub files: [u64; 7] = [0; 7]
+    pub largest: Vec<u32> = []
+    pub rebuildable: Vec<u32> = []
+    pub rebuildable_bytes: u64 = 0
+    /// Something changed since; gather again.
+    pub is_stale: bool = false
+}
+
+pub const LARGEST: u64 = 200
+
+/// With `only`, the largest files are those of that kind.
+pub fn Tree.insight(t: Tree, folder: u32, only: Option<leafblower.kind.Kind> = .None) -> Insight {
+    let out = Insight { folder }
+    // Files at or above `floor` may be among the largest; it rises as better ones turn up.
+    let floor: u64 = 1
+    let wanted = if only is .Some(k) { k.index() } else { std.u64.MAX }
+    if t.is_empty() { return out }
+    let stack: Vec<u32> = [folder]
+    while (try stack.pop()).ok() is .Some(at) {
+        let dir = t.nodes[at.to_u64()]
+        for id in dir.first..dir.first + dir.count {
+            let n = t.nodes[id.to_u64()]
+            if (n.bits & REMOVED) != 0 { continue }
+            if (n.bits & REBUILDABLE) != 0 && n.size > 0 && at_top(t, id, folder) {
+                out.rebuildable.push(id)
+                out.rebuildable_bytes += n.size
+            }
+            if n.is_dir() {
+                if n.count > 0 { stack.push(id) }
+                continue
+            }
+            let k = (n.bits >> KIND_SHIFT).to_u64()
+            out.bytes[k] += n.size
+            out.files[k] += 1
+            if n.size >= floor && (wanted == std.u64.MAX || wanted == k) {
+                out.largest.push(id)
+                if out.largest.len() >= LARGEST * 8 {
+                    sort_by_size(t, mut out.largest)
+                    out.largest.truncate(LARGEST)
+                    floor = t.node(out.largest[LARGEST - 1]).size + 1
+                }
+            }
+        }
+    }
+    sort_by_size(t, mut out.largest)
+    out.largest.truncate(LARGEST)
+    sort_by_size(t, mut out.rebuildable)
+    out
+}
+
+/// Whether no folder between `folder` and `id` is rebuildable itself.
+priv fn at_top(t: Tree, id: u32, folder: u32) -> bool {
+    let at = t.node(id).parent
+    while at > folder {
+        let n = t.node(at)
+        if n.has(REBUILDABLE) { return false }
+        at = n.parent
+    }
+    true
+}
+
+pub struct Found { pub ids: Vec<u32> = [], pub total: u64 = 0 }
+
+/// Items in `folder` whose name contains `query`, ignoring case: the `most` biggest, and how many
+/// there are.
+pub fn search(t: Tree, folder: u32, query: str, most: u64) -> Found {
+    let out = Found {}
+    let want: Vec<u8> = []
+    for c in std.bytes.of_str(query.trim()) { want.push(lower(c)) }
+    if want.is_empty() || t.is_empty() { return out }
+    let names = t.names.view_of()
+    let floor: u64 = 0
+    let stack: Vec<u32> = [folder]
+    while (try stack.pop()).ok() is .Some(at) {
+        let dir = t.nodes[at.to_u64()]
+        for id in dir.first..dir.first + dir.count {
+            let n = t.nodes[id.to_u64()]
+            if (n.bits & REMOVED) != 0 { continue }
+            if n.count > 0 { stack.push(id) }
+            if !contains(names, n.name_at.to_u64(), n.name_len.to_u64(), want) { continue }
+            out.total += 1
+            if n.size < floor { continue }
+            out.ids.push(id)
+            if out.ids.len() >= most * 8 {
+                sort_by_size(t, mut out.ids)
+                out.ids.truncate(most)
+                floor = t.node(out.ids[most - 1]).size
+            }
+        }
+    }
+    sort_by_size(t, mut out.ids)
+    out.ids.truncate(most)
+    out
+}
+
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 0x20 } else { c } }
+
+priv fn contains(names: [u8], from: u64, len: u64, want: [u8]) -> bool {
+    if len < want.len() { return false }
+    let first = want[0]
+    for i in from..from + len - want.len() + 1 {
+        if lower(names[i]) != first { continue }
+        let k: u64 = 1
+        while k < want.len() && lower(names[i + k]) == want[k] { k += 1 }
+        if k == want.len() { return true }
+    }
+    false
+}

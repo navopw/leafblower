@@ -1,0 +1,190 @@
+/// These tests only ever touch folders they made themselves. The one bin they are given is a
+/// folder next to them; nothing here can reach the macOS Trash.
+namespace leafblower.trash
+
+fn refusal(path: str) -> Option<Refusal> { check_path(path, "/Users/me") }
+
+test "only what is inside the home folder may go" {
+    assert refusal("/") == .Some(.Protected)
+    assert refusal("/Users") == .Some(.Protected)
+    assert refusal("/Users/me") == .Some(.Protected)
+    assert refusal("/Users/meg/file") == .Some(.OutsideHome)
+    assert refusal("/Users/other/file") == .Some(.OutsideHome)
+    assert refusal("/System/Library") == .Some(.OutsideHome)
+    assert refusal("/Applications/Safari.app") == .Some(.OutsideHome)
+    assert refusal("/tmp/file") == .Some(.OutsideHome)
+    assert refusal("/Users/me/file") == .None
+}
+
+test "folders the system relies on stay, their contents may go" {
+    assert refusal("/Users/me/Library") == .Some(.Protected)
+    assert refusal("/Users/me/LIBRARY") == .Some(.Protected)
+    assert refusal("/Users/me/Documents") == .Some(.Protected)
+    assert refusal("/Users/me/Library/Caches") == .Some(.Protected)
+    assert refusal("/Users/me/Library/Mobile Documents/com~apple~CloudDocs") == .Some(.Protected)
+    assert refusal("/Users/me/.local") == .Some(.Protected)
+    assert refusal("/Users/me/Documents/old.pdf") == .None
+    assert refusal("/Users/me/Library/Caches/com.example") == .None
+    assert refusal("/Users/me/Documents2") == .None
+}
+
+test "secrets and the Trash stay with everything in them" {
+    assert refusal("/Users/me/.ssh") == .Some(.Protected)
+    assert refusal("/Users/me/.ssh/id_ed25519") == .Some(.Protected)
+    assert refusal("/Users/me/.Trash/old") == .Some(.Protected)
+    assert refusal("/Users/me/Library/Keychains/login.keychain-db") == .Some(.Protected)
+    assert refusal("/Users/me/.sshfoo") == .None
+}
+
+test "paths that are not plain are refused" {
+    assert refusal("/Users/me/a/../b") == .Some(.Moved)
+    assert refusal("/Users/me/./a") == .Some(.Moved)
+    assert refusal("/Users/me//a") == .Some(.Moved)
+    assert refusal("/Users/me/a/") == .Some(.Moved)
+    assert check_path("/Users/me/a", "") == .Some(.OutsideHome)
+    assert check_path("/Users/me/a", "/") == .Some(.OutsideHome)
+}
+
+fn exists(path: str) -> bool needs { leafblower.disk.Sys } { (try leafblower.disk.stat(path)).is_ok() }
+
+test "an item goes to the bin and comes back" {
+    provide { std.sys.Host, leafblower.disk.Sys, Files, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = leafblower.disk.test_root(tmp)?
+        let home = "$base/home"
+        std.sys.Fs.make_dir_all("$base/bin")?
+        leafblower.disk.test_file(home, "old/a.txt", 5000)?
+        leafblower.disk.test_file(home, "keep/b.txt", 5000)?
+        let t = leafblower.scan.test_scan(home, home)
+        provide { Bin.Folder("$base/bin") } {
+            let done = move_to_bin(item(t, leafblower.scan.test_find(t, "old")), home)?
+            assert !exists("$home/old")
+            assert exists("$base/bin/1-old/a.txt")
+            assert exists("$home/keep/b.txt")
+            put_back(done)?
+            assert exists("$home/old/a.txt")
+            assert !exists("$base/bin/1-old")
+        }
+    }
+}
+
+test "putting back never replaces something new" {
+    provide { std.sys.Host, leafblower.disk.Sys, Files, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = leafblower.disk.test_root(tmp)?
+        let home = "$base/home"
+        std.sys.Fs.make_dir_all("$base/bin")?
+        leafblower.disk.test_file(home, "a.txt", 5)?
+        let t = leafblower.scan.test_scan(home, home)
+        provide { Bin.Folder("$base/bin") } {
+            let done = move_to_bin(item(t, leafblower.scan.test_find(t, "a.txt")), home)?
+            leafblower.disk.test_file(home, "a.txt", 99)?
+            assert (try put_back(done)).is_err()
+            assert std.sys.Fs.read("$home/a.txt")?.len() == 99
+            assert exists("$base/bin/1-a.txt")
+        }
+    }
+}
+
+test "whatever changed place since the scan is refused" {
+    provide { std.sys.Host, leafblower.disk.Sys, Files, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = leafblower.disk.test_root(tmp)?
+        let home = "$base/home"
+        leafblower.disk.test_file(home, "gone.txt", 5)?
+        leafblower.disk.test_file(home, "replaced.txt", 5)?
+        leafblower.disk.test_file(home, "folder/inner.txt", 5)?
+        leafblower.disk.test_file(base, "elsewhere/inner.txt", 5)?
+        let t = leafblower.scan.test_scan(home, home)
+        let gone = item(t, leafblower.scan.test_find(t, "gone.txt"))
+        let replaced = item(t, leafblower.scan.test_find(t, "replaced.txt"))
+        let inner = item(t, leafblower.scan.test_find(t, "folder/inner.txt"))
+        assert check(inner, home) is .None
+
+        std.sys.Fs.rename("$home/gone.txt", "$base/moved.txt")?
+        std.sys.Fs.rename("$home/replaced.txt", "$base/first.txt")?
+        leafblower.disk.test_file(home, "replaced.txt", 5)?
+        std.sys.Fs.rename("$home/folder", "$base/folder")?
+        std.sys.Fs.symlink("$base/elsewhere", "$home/folder")?
+
+        assert check(gone, home) == .Some(.Gone)
+        assert check(replaced, home) == .Some(.Replaced)
+        assert check(inner, home) == .Some(.Moved)
+        assert check(item(t, 0), home) == .Some(.ScannedFolder)
+        assert exists("$base/elsewhere/inner.txt")
+    }
+}
+
+test "judging an item notices changes and repositories, and moves nothing" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = leafblower.disk.test_root(tmp)?
+        let home = "$base/home"
+        leafblower.disk.test_file(home, "same/a.txt", 5000)?
+        leafblower.disk.test_file(home, "edited/deep/a.txt", 5000)?
+        leafblower.disk.test_file(home, "project/.git/HEAD", 5)?
+        let t = leafblower.scan.test_scan(home, home)
+        std.sys.Fs.write("$home/edited/deep/a.txt", Vec.filled<u8>(9000, 1))?
+        let same = judge(item(t, leafblower.scan.test_find(t, "same")), home, Atomic.new(false))
+        assert same.refused is .None && !same.is_changed && same.repositories == 0
+        let edited = judge(item(t, leafblower.scan.test_find(t, "edited")), home, Atomic.new(false))
+        assert edited.is_changed
+        let project = judge(item(t, leafblower.scan.test_find(t, "project")), home, Atomic.new(false))
+        assert project.repositories == 1
+        let file = judge(item(t, leafblower.scan.test_find(t, "same/a.txt")), home, Atomic.new(false))
+        assert file.refused is .None && !file.is_changed
+        assert exists("$home/same/a.txt") && exists("$home/project/.git/HEAD")
+    }
+}
+
+test "items inside other selected items are left out" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = leafblower.disk.test_root(tmp)?
+        leafblower.disk.test_file(root, "a/b/c.txt", 5)?
+        leafblower.disk.test_file(root, "d.txt", 5)?
+        let t = leafblower.scan.test_scan(root, root)
+        let a = leafblower.scan.test_find(t, "a")
+        let c = leafblower.scan.test_find(t, "a/b/c.txt")
+        let d = leafblower.scan.test_find(t, "d.txt")
+        let picked = outermost(t, [c, a, d, a, 0])
+        assert picked.len() == 2 && picked.contains(a) && picked.contains(d)
+        t.remove(a)
+        assert outermost(t, [c, d]).len() == 1
+    }
+}
+
+test "putting back never takes something else that got the name in the bin" {
+    provide { std.sys.Host, leafblower.disk.Sys, Files, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = leafblower.disk.test_root(tmp)?
+        let home = "$base/home"
+        std.sys.Fs.make_dir_all("$base/bin")?
+        leafblower.disk.test_file(home, "in/a.txt", 5)?
+        leafblower.disk.test_file(home, "in/b.txt", 5)?
+        let t = leafblower.scan.test_scan(home, home)
+        provide { Bin.Folder("$base/bin") } {
+            let a = move_to_bin(item(t, leafblower.scan.test_find(t, "in/a.txt")), home)?
+            let b = move_to_bin(item(t, leafblower.scan.test_find(t, "in/b.txt")), home)?
+            // As if the bin had been emptied and used again.
+            std.sys.Fs.rename("$base/bin/1-a.txt", "$base/gone.txt")?
+            assert (try put_back(a)) == .Err(Failed { reason: "It is no longer in the Trash" })
+            leafblower.disk.test_file(base, "bin/1-a.txt", 99)?
+            assert (try put_back(a)) == .Err(Failed { reason: "Something else has its name in the Trash now" })
+            assert exists("$base/bin/1-a.txt") && !exists("$home/in/a.txt")
+
+            std.sys.Fs.rename("$home/in", "$home/out")?
+            assert (try put_back(b)) == .Err(Failed { reason: "The folder it was in is gone" })
+            // Nor through a link that took the folder's place.
+            std.sys.Fs.symlink("$home/out", "$home/in")?
+            assert (try put_back(b)).is_err()
+            assert exists("$base/bin/1-b.txt") && !exists("$home/out/b.txt")
+        }
+    }
+}

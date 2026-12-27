@@ -1,0 +1,149 @@
+/// Squarified treemap (Bruls, Huizing, van Wijk), with folders nested inside folders for as long
+/// as there is room to read them.
+namespace leafblower.layout
+
+@derive(Copy, Eq, Show)
+pub struct Rect { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn Rect.has(r: Rect, x: f32, y: f32) -> bool { x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h }
+pub fn Rect.inset(r: Rect, by: f32) -> Rect { Rect { x: r.x + by, y: r.y + by, w: r.w - 2.0 * by, h: r.h - 2.0 * by } }
+fn Rect.short(r: Rect) -> f32 { if r.w < r.h { r.w } else { r.h } }
+
+@derive(Copy, Eq, Show)
+pub enum Shape {
+    /// A file, or a folder drawn as one block.
+    Leaf
+    /// A folder with its contents on top, below a title strip.
+    Group
+    /// Everything in the folder that is too small to draw.
+    Rest(u32)
+}
+
+@derive(Copy)
+pub struct Tile { pub id: u32, pub rect: Rect, pub depth: u32, pub shape: Shape }
+
+/// Space between neighbours.
+const GAP: f32 = 2.0
+/// Height of a folder's title strip.
+pub const HEADER: f32 = 20.0
+/// Space between a folder's edge and its contents.
+const PADDING: f32 = 3.0
+/// Folders with a shorter side below this are one block; deeper ones need more room to open.
+const MIN_GROUP: f32 = 64.0
+const MIN_DEEP_GROUP: f32 = 170.0
+const DEEP: u32 = 3
+const MAX_DEPTH: u32 = 10
+/// Entries with less area than this go into the "rest" tile.
+const MIN_AREA: f32 = 40.0
+
+/// Tiles for the contents of `folder`. A folder comes before what is inside it, so the last tile
+/// that contains a point is the topmost one.
+pub fn layout(t: leafblower.tree.Tree, folder: u32, bounds: Rect) -> Vec<Tile> {
+    let tiles: Vec<Tile> = Vec.with_capacity<Tile>(2048)
+    if !t.is_empty() { fill(t, folder, bounds, 0, mut tiles) }
+    tiles
+}
+
+pub fn hit(tiles: Vec<Tile>, x: f32, y: f32) -> Option<u64> {
+    let i = tiles.len()
+    while i > 0 {
+        i -= 1
+        if tiles[i].rect.has(x, y) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn fill(t: leafblower.tree.Tree, folder: u32, bounds: Rect, depth: u32, mut tiles: Vec<Tile>) {
+    let n = t.node(folder)
+    if bounds.w <= 1.0 || bounds.h <= 1.0 || n.size == 0 { return }
+    let area_per_byte = bounds.w.to_f64() * bounds.h.to_f64() / n.size.to_f64()
+    // Folders can hold a million files; the invisible ones never get sorted.
+    let least = (MIN_AREA.to_f64() / area_per_byte).to_u64() + 1
+    let ids = t.children_by_size(folder, least)
+    let areas: Vec<f32> = Vec.with_capacity<f32>(ids.len() + 1)
+    let shown: u64 = 0
+    for id in ids {
+        let size = t.node(id).size
+        shown += size
+        areas.push((size.to_f64() * area_per_byte).to_f32())
+    }
+    let hidden = visible_count(t, folder) - ids.len().to_u32()
+    let rest = ((n.size - shown).to_f64() * area_per_byte).to_f32()
+    if hidden > 0 && rest > 1.0 { areas.push(rest) }
+
+    let rects = squarify(areas, bounds)
+    for i in 0..rects.len() {
+        let r = rects[i].inset(GAP / 2.0)
+        // Slivers only look like scratches.
+        if r.w < 1.5 || r.h < 1.5 { continue }
+        if i >= ids.len() {
+            tiles.push(Tile { id: folder, rect: r, depth, shape: .Rest(hidden) })
+            continue
+        }
+        let c = t.node(ids[i])
+        let opens = c.count > 0 && depth + 1 < MAX_DEPTH && r.short() >= (if depth < DEEP { MIN_GROUP } else { MIN_DEEP_GROUP })
+        tiles.push(Tile { id: ids[i], rect: r, depth, shape: if opens { .Group } else { .Leaf } })
+        if opens {
+            fill(t, ids[i], inside(r), depth + 1, mut tiles)
+        }
+    }
+}
+
+pub fn inside(r: Rect) -> Rect {
+    Rect { x: r.x + PADDING, y: r.y + HEADER, w: r.w - 2.0 * PADDING, h: r.h - HEADER - PADDING }
+}
+
+/// Children that take up space.
+priv fn visible_count(t: leafblower.tree.Tree, folder: u32) -> u32 {
+    let n = t.node(folder)
+    let count: u32 = 0
+    for id in n.first..n.first + n.count {
+        let c = t.node(id)
+        if c.size > 0 && !c.has(leafblower.tree.REMOVED) { count += 1 }
+    }
+    count
+}
+
+/// Packs `areas`, biggest first, into `bounds`, row by row along the shorter side. A row grows for
+/// as long as that makes its least square tile more square.
+pub fn squarify(areas: Vec<f32>, bounds: Rect) -> Vec<Rect> {
+    let out: Vec<Rect> = Vec.with_capacity<Rect>(areas.len())
+    let left = bounds
+    let start: u64 = 0
+    while start < areas.len() {
+        let side = left.short()
+        if side <= 0.0 { break }
+        let end = start
+        let sum: f32 = 0.0
+        let least: f32 = 0.0
+        let most: f32 = 0.0
+        let worst: f32 = 0.0
+        while end < areas.len() {
+            let a = areas[end]
+            let s = sum + a
+            let lo = if end == start || a < least { a } else { least }
+            let hi = if a > most { a } else { most }
+            let row = s / side
+            let one = hi / (row * row)
+            let other = row * row / lo
+            let w = if one > other { one } else { other }
+            if end > start && w > worst { break }
+            sum = s
+            least = lo
+            most = hi
+            worst = w
+            end += 1
+        }
+        let is_row = left.w < left.h
+        let thick = sum / side
+        let at = if is_row { left.x } else { left.y }
+        for i in start..end {
+            let length = areas[i] / thick
+            out.push(if is_row { Rect { x: at, y: left.y, w: length, h: thick } } else { Rect { x: left.x, y: at, w: thick, h: length } })
+            at += length
+        }
+        if is_row { left.y += thick; left.h -= thick } else { left.x += thick; left.w -= thick }
+        start = end
+    }
+    out
+}

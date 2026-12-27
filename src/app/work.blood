@@ -1,0 +1,92 @@
+/// The slow part of the app, on a thread of its own: scanning, checking and moving.
+namespace leafblower.app
+
+pub enum Ask {
+    Scan { serial: u64, root: str }
+    Judge { serial: u64, items: Vec<leafblower.trash.Item> }
+    Trash { scan: u64, items: Vec<leafblower.trash.Item> }
+    PutBack(Batch)
+    Quit
+}
+
+pub enum Tell {
+    Scanned { serial: u64, tree: Option<leafblower.tree.Tree>, failure: leafblower.scan.Failure }
+    Judged { serial: u64, verdicts: Vec<leafblower.trash.Verdict> }
+    Moved { batch: Batch, failed: Vec<str> }
+    Back { scan: u64, ids: Vec<u32>, failed: Vec<str> }
+}
+
+/// What was moved to the Trash in one go. The ids in it belong to that scan and no other.
+pub struct Batch { pub scan: u64, pub items: Vec<leafblower.trash.Trashed> }
+
+/// Does what is asked until it is asked to quit. `host` is the window to wake with every answer.
+/// `wanted` is the serial number of the scan or check that should still run; `stop` ends it early.
+pub fn work_until_quit(
+    asks: std.sync.Channel<Ask>, tells: std.sync.Channel<Tell>, wanted: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<bool>, totals: std.sync.Mutex<leafblower.scan.Totals>, home: str, host: u64
+) needs { leafblower.disk.Sys, leafblower.trash.Bin, leafblower.trash.Files, leafblower.mac.Shared, std.tasks.Tasks } {
+    loop {
+        let .Ok(ask) = try asks.recv() else { break }
+        let answer: Tell = match move ask {
+            .Quit => break
+            .Scan { serial, root } => {
+                leafblower.scan.reset(stop, totals)
+                heed(serial, wanted, stop)
+                match leafblower.scan.run(root, home, stop, totals) {
+                    .Ok(t) => .Scanned { serial, tree: .Some(t), failure: .Cancelled }
+                    .Err(f) => .Scanned { serial, tree: .None, failure: f }
+                }
+            }
+            .Judge { serial, items } => {
+                stop.store(false, .SeqCst)
+                heed(serial, wanted, stop)
+                let verdicts: Vec<leafblower.trash.Verdict> = []
+                for it in move items {
+                    if stop.load(.Relaxed) { break }
+                    let v = leafblower.trash.judge(move it, home, stop)
+                    // Desktop and Documents can be in iCloud too, which their paths do not say.
+                    if v.refused is .None && !v.is_synced { v.is_synced = leafblower.mac.is_in_icloud(v.item.path) }
+                    verdicts.push(move v)
+                }
+                // Half an answer must never look like a whole one.
+                if stop.load(.SeqCst) { continue }
+                .Judged { serial, verdicts: move verdicts }
+            }
+            .Trash { scan, items } => trash(scan, items, home)
+            .PutBack(batch) => put_back(batch)
+        }
+        let _ = tells.send(move answer)
+        leafblower.mac.wake(host)
+    }
+}
+
+/// Stops what was cancelled or replaced before it began. Whoever cancels changes `wanted` first and
+/// sets `stop` after, so one of the two is always seen.
+priv fn heed(serial: u64, wanted: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) {
+    if wanted.load(.SeqCst) != serial { stop.store(true, .SeqCst) }
+}
+
+/// Moves the items one by one. One that fails does not keep the others from going.
+fn trash(scan: u64, items: Vec<leafblower.trash.Item>, home: str) -> Tell needs { leafblower.disk.Sys, leafblower.trash.Bin } {
+    let trashed: Vec<leafblower.trash.Trashed> = []
+    let failed: Vec<str> = []
+    for it in items {
+        match try leafblower.trash.move_to_bin(it, home) {
+            .Ok(t) => trashed.push(move t)
+            .Err(e) => failed.push("${leafblower.scan.base_name(std.text.from_utf8_lossy(it.path))}: ${e.reason}.")
+        }
+    }
+    .Moved { batch: Batch { scan, items: move trashed }, failed: move failed }
+}
+
+fn put_back(batch: Batch) -> Tell needs { leafblower.trash.Files, leafblower.disk.Sys } {
+    let ids: Vec<u32> = []
+    let failed: Vec<str> = []
+    for t in batch.items {
+        match try leafblower.trash.put_back(t) {
+            .Ok(()) => ids.push(t.id)
+            .Err(e) => failed.push("${leafblower.scan.base_name(std.text.from_utf8_lossy(t.from))}: ${e.reason}.")
+        }
+    }
+    .Back { scan: batch.scan, ids: move ids, failed: move failed }
+}

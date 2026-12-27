@@ -1,0 +1,156 @@
+/// What a file is, judged by its name alone. Drives the colours, the legend and the
+/// "can be rebuilt" list.
+namespace leafblower.kind
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Other, Media, Archive, App, Document, Code, Data }
+
+pub const COUNT: u64 = 7
+pub const ALL: [Kind; 7] = [.Media, .Archive, .App, .Data, .Code, .Document, .Other]
+
+pub fn Kind.index(k: Kind) -> u64 {
+    match k { .Other => 0, .Media => 1, .Archive => 2, .App => 3, .Document => 4, .Code => 5, .Data => 6 }
+}
+
+pub fn from_index(i: u64) -> Kind {
+    if i == 1 { .Media } else if i == 2 { .Archive } else if i == 3 { .App } else if i == 4 { .Document }
+    else if i == 5 { .Code } else if i == 6 { .Data } else { .Other }
+}
+
+pub fn Kind.label(k: Kind) -> str {
+    match k {
+        .Other => "Other"
+        .Media => "Photos, video, audio"
+        .Archive => "Archives & disk images"
+        .App => "Apps & binaries"
+        .Document => "Documents"
+        .Code => "Code & text"
+        .Data => "Databases & models"
+    }
+}
+
+const MEDIA: str = "mov mp4 m4v mkv avi webm mpg mpeg braw mxf mts jpg jpeg png heic heif gif webp tif tiff bmp psd psb raw dng cr2 cr3 nef arw raf svg icns avif jxl exr mp3 m4a aac wav aif aiff flac alac ogg opus caf m4b blend fbx usdz"
+const ARCHIVE: str = "zip gz tgz bz2 xz zst 7z rar tar lz4 dmg iso img pkg xip ipsw ipa apk aab jar war deb rpm whl crate gem nupkg sparseimage vsix br"
+const APP: str = "dylib so a o rlib rmeta exe dll node wasm car metallib pyc class nib lib pdb swiftmodule bc"
+const DOCUMENT: str = "pdf doc docx xls xlsx ppt pptx pages numbers key epub txt md rtf csv tsv ttf otf woff woff2 fig sketch"
+const CODE: str = "html htm css scss js mjs cjs jsx ts tsx mts cts rs py go c h cc cpp hpp m mm swift java kt rb php sh sql vue svelte json yaml yml toml xml plist strings log map ipynb blood zig lock"
+const DATA: str = "db sqlite sqlite3 db-wal sqlite-wal mdb realm ldb sst pack idx bin dat data parquet arrow npy npz h5 pt pth ckpt onnx gguf ggml safetensors mlmodel vmdk vdi qcow2 vhd vhdx mem vmem wal"
+
+/// No extension we know is longer.
+const LONGEST: u64 = 12
+const SLOTS: u64 = 1024
+
+/// Extension to kind, as an open-addressing table. Build one per thread.
+pub struct Table { keys: Vec<u64>, kinds: Vec<u8> }
+
+pub fn Table.new() -> Table {
+    let t = Table { keys: Vec.filled<u64>(SLOTS, 0), kinds: Vec.filled<u8>(SLOTS, 0) }
+    t.add(MEDIA, .Media)
+    t.add(ARCHIVE, .Archive)
+    t.add(APP, .App)
+    t.add(DOCUMENT, .Document)
+    t.add(CODE, .Code)
+    t.add(DATA, .Data)
+    t
+}
+
+priv fn Table.add(mut t: Table, words: str, kind: Kind) {
+    for word in words.split(" ") {
+        let key = hash(word, 0)
+        let at = key & (SLOTS - 1)
+        while t.keys[at] != 0 && t.keys[at] != key { at = (at + 1) & (SLOTS - 1) }
+        // The first list that names an extension wins.
+        if t.keys[at] == 0 {
+            t.keys[at] = key
+            t.kinds[at] = kind.index().to_u8()
+        }
+    }
+}
+
+/// Lowercased FNV-1a of `name[from..]`, never 0.
+@overflow(wrap)
+priv fn hash(name: [u8], from: u64) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for i in from..name.len() {
+        let c = name[i]
+        if c >= 'A' && c <= 'Z' { c |= 0x20 }
+        h = (h ^ c.to_u64()) * 0x100000001b3
+    }
+    h | 1
+}
+
+pub fn Table.of(t: Table, name: [u8]) -> Kind {
+    let n = name.len()
+    let low = if n > LONGEST + 1 { n - LONGEST - 1 } else { 0 }
+    let i = n
+    // A dot in front is a hidden file, not an extension.
+    while i > low + 1 || (i > low && low > 0) {
+        i -= 1
+        if name[i] == '.' {
+            if i + 1 == n { return .Other }
+            let key = hash(name, i + 1)
+            let at = key & (SLOTS - 1)
+            while t.keys[at] != 0 {
+                if t.keys[at] == key { return from_index(t.kinds[at].to_u64()) }
+                at = (at + 1) & (SLOTS - 1)
+            }
+            return .Other
+        }
+    }
+    .Other
+}
+
+/// Files whose presence says that a tool made the folder next to them.
+pub const HAS_PACKAGE_JSON: u32 = 1
+pub const HAS_CARGO_TOML: u32 = 2
+pub const HAS_PODFILE: u32 = 4
+pub const HAS_GRADLE: u32 = 8
+pub const HAS_SWIFT_PACKAGE: u32 = 16
+pub const HAS_ZIG: u32 = 32
+pub const HAS_COMPOSER: u32 = 64
+pub const HAS_TERRAFORM: u32 = 128
+pub const HAS_FLUTTER: u32 = 256
+/// `pyvenv.cfg`: this very folder is a Python environment.
+pub const IS_PYTHON_ENV: u32 = 512
+/// `CACHEDIR.TAG`: this very folder says it is a cache. Check its signature first.
+pub const MAY_BE_CACHE: u32 = 1024
+
+pub fn marker(name: [u8]) -> u32 {
+    // Every marker has one of these lengths, and most names have none of them.
+    match name.len() {
+        7 => if name.eq(b"Podfile") { HAS_PODFILE } else { 0 }
+        9 => if name.eq(b"build.zig") { HAS_ZIG } else { 0 }
+        10 => if name.eq(b"Cargo.toml") { HAS_CARGO_TOML } else if name.eq(b"pyvenv.cfg") { IS_PYTHON_ENV } else { 0 }
+        12 => if name.eq(b"package.json") { HAS_PACKAGE_JSON } else if name.eq(b"build.gradle") { HAS_GRADLE }
+            else if name.eq(b"CACHEDIR.TAG") { MAY_BE_CACHE } else if name.eq(b"pubspec.yaml") { HAS_FLUTTER } else { 0 }
+        13 => if name.eq(b"Package.swift") { HAS_SWIFT_PACKAGE } else if name.eq(b"composer.json") { HAS_COMPOSER } else { 0 }
+        16 => if name.eq(b"build.gradle.kts") { HAS_GRADLE } else { 0 }
+        19 => if name.eq(b".terraform.lock.hcl") { HAS_TERRAFORM } else { 0 }
+        _ => 0
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Rebuild {
+    No
+    /// The name alone says so.
+    Always
+    /// Only next to one of these markers.
+    Beside(u32)
+}
+
+/// Whether a folder of this name is something a tool can make again.
+pub fn rebuildable(name: [u8]) -> Rebuild {
+    match name.len() {
+        4 => if name.eq(b"Pods") { .Beside(HAS_PODFILE) } else { .No }
+        5 => if name.eq(b".next") || name.eq(b".nuxt") { .Beside(HAS_PACKAGE_JSON) } else if name.eq(b"build") { .Beside(HAS_GRADLE | HAS_FLUTTER) } else { .No }
+        6 => if name.eq(b"target") { .Beside(HAS_CARGO_TOML) } else if name.eq(b".turbo") { .Always } else if name.eq(b".build") { .Beside(HAS_SWIFT_PACKAGE) } else if name.eq(b"vendor") { .Beside(HAS_COMPOSER) } else { .No }
+        7 => if name.eq(b".gradle") { .Beside(HAS_GRADLE) } else if name.eq(b"zig-out") { .Beside(HAS_ZIG) } else { .No }
+        8 => if name.eq(b"_cacache") { .Always } else { .No }
+        10 => if name.eq(b".zig-cache") { .Beside(HAS_ZIG) } else if name.eq(b".terraform") { .Beside(HAS_TERRAFORM) } else if name.eq(b".dart_tool") { .Beside(HAS_FLUTTER) } else { .No }
+        11 => if name.eq(b"DerivedData") || name.eq(b"__pycache__") || name.eq(b".mypy_cache") || name.eq(b".ruff_cache") { .Always } else if name.eq(b".svelte-kit") { .Beside(HAS_PACKAGE_JSON) } else { .No }
+        12 => if name.eq(b"node_modules") { .Beside(HAS_PACKAGE_JSON) } else { .No }
+        13 => if name.eq(b".pytest_cache") || name.eq(b".parcel-cache") { .Always } else { .No }
+        _ => .No
+    }
+}

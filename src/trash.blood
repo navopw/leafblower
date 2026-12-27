@@ -1,0 +1,317 @@
+/// The rules for moving things to the Trash, and moving them back.
+///
+/// Nothing in this program deletes. `Bin.put` is the only way an item leaves its place, and `check`
+/// runs right before every call to it.
+namespace leafblower.trash
+
+/// Where trashed items go. The app uses the macOS Trash; tests and the sandbox use a folder.
+pub shareable service Bin {
+    /// Moves the item at `path` into the bin and returns where it is now.
+    fn put(path: [u8]) -> Vec<u8> fails { Failed }
+}
+
+@derive(Eq, Show)
+pub struct Failed { pub reason: str }
+
+/// Never replace what is at the new place.
+const RENAME_EXCL: u32 = 4
+/// Never go through a symbolic link.
+const RENAME_NOFOLLOW_ANY: u32 = 16
+
+pub shareable extern service Files {
+    priv fn renamex_np(@ptr from: [u8], @ptr to: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renamex_np"
+}
+
+/// Folders in the home folder that macOS or most apps rely on. The folders themselves are off
+/// limits; what is inside them is not.
+const KEEP_FOLDERS: [str; 27] = [
+    "applications", "desktop", "documents", "downloads", "library", "movies", "music", "pictures", "public"
+    ".cache", ".config", ".local", ".local/share", ".local/bin"
+    "library/application support", "library/caches", "library/cloudstorage", "library/containers"
+    "library/developer", "library/group containers", "library/launchagents", "library/mail"
+    "library/messages", "library/mobile documents", "library/mobile documents/com~apple~clouddocs"
+    "library/photos", "library/preferences"
+]
+
+/// Off limits with everything inside: secrets, and the Trash itself.
+const KEEP_CONTENTS: [str; 5] = [".trash", ".ssh", ".gnupg", "library/keychains", ".password-store"]
+
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    ScannedFolder
+    OutsideHome
+    Protected
+    Volume
+    Gone
+    Replaced
+    Moved
+}
+
+pub fn Refusal.reason(r: Refusal) -> str {
+    match r {
+        .ScannedFolder => "This is the folder you scanned"
+        .OutsideHome => "Only items inside your home folder can be moved"
+        .Protected => "macOS or your apps need this folder"
+        .Volume => "This is a separate volume"
+        .Gone => "It no longer exists"
+        .Replaced => "Something else is there now. Scan again"
+        .Moved => "A folder around it was moved. Scan again"
+    }
+}
+
+/// A folder on the way down to an item: the first `end` bytes of the item's path.
+@derive(Copy)
+pub struct Around { pub end: u64, pub ino: u64 }
+
+/// Everything needed to judge one scanned item without the tree at hand.
+pub struct Item {
+    pub id: u32
+    /// The exact bytes of the path, no NUL at the end.
+    pub path: Vec<u8>
+    pub around: Vec<Around>
+    pub dev: u32
+    pub ino: u64
+    pub bits: u16
+    pub size: u64
+    pub items: u32
+    pub print: u64
+}
+
+/// Whether the disk still has what was scanned: every inode and time in a folder, in any order.
+@overflow(wrap)
+pub fn fingerprint(t: leafblower.tree.Tree, id: u32) -> u64 {
+    let sum = mix(t.node(id).mtime_ns.to_u64())
+    let stack: Vec<u32> = [id]
+    while (try stack.pop()).ok() is .Some(at) {
+        let dir = t.node(at)
+        for i in dir.first..dir.first + dir.count {
+            let n = t.node(i)
+            sum += mix(n.ino ^ n.mtime_ns.to_u64().rotate_left(32))
+            if n.count > 0 { stack.push(i) }
+        }
+    }
+    sum
+}
+
+@overflow(wrap)
+priv fn mix(x: u64) -> u64 {
+    let h = (x ^ (x >> 31)) * 0x9e3779b97f4a7c15
+    h ^ (h >> 29)
+}
+
+pub fn item(t: leafblower.tree.Tree, id: u32) -> Item {
+    let n = t.node(id)
+    let around: Vec<Around> = []
+    let chain = t.ancestry(id)
+    let end: u64 = if t.root_path == "/" { 0 } else { t.root_path.len() }
+    for i in 0..chain.len() - 1 {
+        if i > 0 { end += 1 + t.name_bytes(chain[i]).len() }
+        around.push(Around { end: if end == 0 { 1 } else { end }, ino: t.node(chain[i]).ino })
+    }
+    Item {
+        id, path: t.path(id), around: move around, dev: t.dev, ino: n.ino, bits: n.bits
+        size: n.size, items: n.items, print: fingerprint(t, id)
+    }
+}
+
+/// Drops repeats, items that are gone, and items inside another selected folder.
+pub fn outermost(t: leafblower.tree.Tree, selection: [u32]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    for id in selection { if id != leafblower.tree.ROOT && t.exists(id) { ids.push(id) } }
+    ids.sort()
+    let out: Vec<u32> = []
+    for i in 0..ids.len() {
+        if i > 0 && ids[i] == ids[i - 1] { continue }
+        let covered = false
+        let at = t.node(ids[i]).parent
+        while at != leafblower.tree.ROOT && !covered {
+            covered = has_sorted(ids, at)
+            at = t.node(at).parent
+        }
+        if !covered { out.push(ids[i]) }
+    }
+    out
+}
+
+priv fn has_sorted(ids: Vec<u32>, id: u32) -> bool {
+    let lo: u64 = 0
+    let hi = ids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ids[mid] == id { return true }
+        if ids[mid] < id { lo = mid + 1 } else { hi = mid }
+    }
+    false
+}
+
+/// Judges by the path alone. Both are absolute, without links and without a slash at the end.
+pub fn check_path(path: [u8], home: [u8]) -> Option<Refusal> {
+    if home.len() < 2 || home[0] != '/' { return .Some(.OutsideHome) }
+    let is_above = path.len() <= home.len() && home[..path.len()].eq(path)
+        && (path.len() == home.len() || path.len() <= 1 || home[path.len()] == '/')
+    if is_above { return .Some(.Protected) }
+    if path.len() < home.len() + 2 || !path[..home.len()].eq(home) || path[home.len()] != '/' { return .Some(.OutsideHome) }
+    // The macOS file system ignores case, so `~/library` is `~/Library`.
+    let inside: Vec<u8> = []
+    for c in path[home.len() + 1..] {
+        if c == 0 { return .Some(.Moved) }
+        inside.push(if c >= 'A' && c <= 'Z' { c | 0x20 } else { c })
+    }
+    let from: u64 = 0
+    for i in 0..inside.len() + 1 {
+        if i < inside.len() && inside[i] != '/' { continue }
+        let part = inside.view_of()[from..i]
+        if part.is_empty() || part.eq(b".") || part.eq(b"..") { return .Some(.Moved) }
+        from = i + 1
+    }
+    for keep in KEEP_FOLDERS { if is_at_or_above(inside, keep) { return .Some(.Protected) } }
+    for keep in KEEP_CONTENTS {
+        if is_at_or_above(inside, keep) || is_at_or_above(keep, inside) { return .Some(.Protected) }
+    }
+    .None
+}
+
+/// Whether `a` is `b` or a folder around it.
+priv fn is_at_or_above(a: [u8], b: [u8]) -> bool {
+    a.len() <= b.len() && b[..a.len()].eq(a) && (a.len() == b.len() || b[a.len()] == '/')
+}
+
+/// Judges a scanned item by the disk as it is right now.
+pub fn check(it: Item, home: str) -> Option<Refusal> needs { leafblower.disk.Sys } {
+    if it.id == leafblower.tree.ROOT || it.around.is_empty() { return .Some(.ScannedFolder) }
+    if (it.bits & leafblower.tree.MOUNT) != 0 { return .Some(.Volume) }
+    if check_path(it.path, home) is .Some(r) { return .Some(r) }
+    // A folder on the way that was swapped, or turned into a link, would redirect the move.
+    let path = it.path.view_of()
+    for i in 1..it.around[0].end {
+        if path[i] == '/' && !is_real_folder(path[..i]) { return .Some(.Moved) }
+    }
+    for a in it.around {
+        let .Ok(s) = try leafblower.disk.stat(path[..a.end]) else { return .Some(.Gone) }
+        if !(s.file_type is .Dir) || s.ino != a.ino || s.dev != it.dev { return .Some(.Moved) }
+    }
+    let .Ok(s) = try leafblower.disk.stat(path) else { return .Some(.Gone) }
+    if s.dev != it.dev { return .Some(.Volume) }
+    let is_same_type = (s.file_type is .Dir) == ((it.bits & leafblower.tree.DIR) != 0)
+        && (s.file_type is .Symlink) == ((it.bits & leafblower.tree.SYMLINK) != 0)
+    if s.ino != it.ino || !is_same_type { return .Some(.Replaced) }
+    .None
+}
+
+priv fn is_real_folder(path: [u8]) -> bool needs { leafblower.disk.Sys } {
+    match try leafblower.disk.stat(path) { .Ok(s) => s.file_type is .Dir, .Err(_) => false }
+}
+
+/// What to tell the user about one item before they confirm.
+pub struct Verdict {
+    pub item: Item
+    pub refused: Option<Refusal> = .None
+    /// Edited, added to or partly emptied since the scan.
+    pub is_changed: bool = false
+    /// Has contents nobody could look at.
+    pub is_incomplete: bool = false
+    /// Some of its bytes have another name, so they may stay in use.
+    pub is_shared: bool = false
+    /// In iCloud Drive or another synced folder: goes away on every device.
+    pub is_synced: bool = false
+    /// Git repositories inside.
+    pub repositories: u64 = 0
+    pub size: u64 = 0
+}
+
+/// Checks an item and gathers warnings, by scanning it again. Changes nothing. Once `stop` is set
+/// the verdict is worth nothing.
+pub fn judge(move it: Item, home: str, stop: std.sync.Atomic<bool>) -> Verdict needs { leafblower.disk.Sys, std.tasks.Tasks } {
+    let v = Verdict { size: it.size, refused: check(it, home), item: move it }
+    if !(v.refused is .None) { return v }
+    let inside = v.item.path.view_of()[home.len() + 1..]
+    v.is_synced = is_at_or_above(b"Library/Mobile Documents", inside) || is_at_or_above(b"Library/CloudStorage", inside)
+    v.is_incomplete = (v.item.bits & leafblower.tree.INCOMPLETE) != 0
+    v.is_shared = (v.item.bits & leafblower.tree.SHARED) != 0
+    if (v.item.bits & leafblower.tree.DIR) == 0 {
+        let now = (try leafblower.disk.stat(v.item.path)).ok() ?? leafblower.disk.Stat {}
+        v.is_changed = mix(now.mtime_ns.to_u64()) != v.item.print
+        return v
+    }
+    // A name that is not text cannot be scanned by path; say what is not known.
+    let .Ok(path) = try std.text.from_utf8_slice(v.item.path) else { v.is_changed = true; return v }
+    let totals = Mutex.new(leafblower.scan.Totals {})
+    defer { let _ = Mutex.into_inner(move totals) }
+    match leafblower.scan.run(path, home, stop, totals) {
+        .Ok(t) => {
+            v.is_changed = fingerprint(t, leafblower.tree.ROOT) != v.item.print
+            v.is_incomplete = t.node(leafblower.tree.ROOT).has(leafblower.tree.INCOMPLETE)
+            for i in 1..t.len() {
+                let id = i.to_u32()
+                if t.node(id).has(leafblower.tree.SHARED) { v.is_shared = true }
+                if t.name_bytes(id).eq(b".git") { v.repositories += 1 }
+            }
+        }
+        .Err(_) => v.is_incomplete = true
+    }
+    v
+}
+
+/// Something in the bin that can be moved back.
+pub struct Trashed {
+    pub id: u32
+    pub from: Vec<u8>
+    /// Empty if macOS did not say.
+    pub to: Vec<u8>
+    pub dev: u32
+    pub ino: u64
+    pub size: u64
+}
+
+/// Checks once more, then moves one item.
+pub fn move_to_bin(it: Item, home: str) -> Trashed needs { Bin, leafblower.disk.Sys } fails { Failed } {
+    if check(it, home) is .Some(r) { fail Failed { reason: r.reason() } }
+    let to = Bin.put(it.path)?
+    Trashed { id: it.id, from: it.path.clone(), to: move to, dev: it.dev, ino: it.ino, size: it.size }
+}
+
+/// Moves an item back to where it was. Never replaces anything, and never takes something else that
+/// got the same name in the bin after it was emptied.
+pub fn put_back(t: Trashed) needs { Files, leafblower.disk.Sys } fails { Failed } {
+    let .Ok(s) = try leafblower.disk.stat(t.to) else { fail Failed { reason: "It is no longer in the Trash" } }
+    if s.ino != t.ino || s.dev != t.dev { fail Failed { reason: "Something else has its name in the Trash now" } }
+    let end = t.from.len()
+    while end > 1 && t.from[end - 1] != '/' { end -= 1 }
+    if !is_real_folder(t.from.view_of()[..end - 1]) { fail Failed { reason: "The folder it was in is gone" } }
+    rename_new(t.to, t.from)?
+}
+
+/// Moves `from` to `to`, but only if nothing is at `to`.
+pub fn rename_new(from: [u8], to: [u8]) needs { Files } fails { Failed } {
+    let a = zero_ended(from)
+    let b = zero_ended(to)
+    try { let _ = Files.renamex_np(a, b, RENAME_EXCL | RENAME_NOFOLLOW_ANY)? } catch {
+        std.os.Errno { code } => {
+            let reason = if code == std.os.EEXIST { "Something else is there now" } else if code == std.os.ENOENT { "It is no longer there" } else { "macOS refused, error $code" }
+            fail Failed { reason: move reason }
+        }
+    }
+}
+
+priv fn zero_ended(path: [u8]) -> Vec<u8> {
+    let z = path.to_vec()
+    z.push(0)
+    z
+}
+
+/// A plain folder as the bin, for tests and the sandbox. The folder has to exist.
+pub layer Bin.Folder(move folder: str): Bin needs { Files } {
+    fn put(path: [u8]) -> Vec<u8> fails { Failed } {
+        let start = path.len()
+        while start > 0 && path[start - 1] != '/' { start -= 1 }
+        for n in 1..10_000u64 {
+            let to = std.bytes.of_str("$folder/$n-")
+            to.append_copy(path[start..].to_vec())
+            match try rename_new(path, to) {
+                .Ok(()) => return to
+                .Err(e) => if e.reason != "Something else is there now" { fail e }
+            }
+        }
+        fail Failed { reason: "The bin is full" }
+    }
+}
