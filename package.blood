@@ -1,7 +1,7 @@
 /// Leafblower: see what fills your disk, and move what you don't need to the Trash.
 Package {
     name: "leafblower"
-    version: "2.0.1"
+    version: "2.1.0"
     toolchain: "0.0.25"
     src: "src"
     entry: "leafblower.main"
