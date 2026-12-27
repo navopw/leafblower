@@ -27,20 +27,12 @@ clicks get you there, and what you don't need goes to the Trash. Changed your mi
 - **Careful.** It has no code that deletes. Every item is checked again right before it moves.
 - **At home on the Mac.** Liquid Glass, light and dark mode, Quick Look, pinch to zoom, full keyboard control.
 
-<div align="center">
-<img src="docs/look.webp" width="920" alt="The same window in dark and in light mode">
-</div>
-
 ## Install
 
 1. **[Download Leafblower.dmg](https://github.com/navopw/leafblower/releases/latest/download/Leafblower.dmg)** and open it.
 2. Drag Leafblower to your Applications folder.
 3. Open it. macOS blocks the first launch, because the app is not notarized by Apple. Go to *System Settings →
    Privacy & Security*, scroll down, and click *Open Anyway*. You only do this once.
-
-<div align="center">
-<img src="docs/install.png" width="600" alt="The disk image: drag Leafblower to the Applications folder">
-</div>
 
 It runs on macOS 15 or later, on Apple silicon and Intel. To see everything, also allow Leafblower under
 *Privacy & Security → Full Disk Access*.
