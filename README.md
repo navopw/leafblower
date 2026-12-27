@@ -55,18 +55,19 @@ certificate from your keychain to keep them.
 
 ## Find your way
 
-| | |
+| To do this | Use |
 |---|---|
-| Look into a folder | Double-click, pinch, `Enter` or `⌘↓` |
-| Back, forward, up | `⌘[` `⌘]` `⌘↑` |
-| Select more than one | `⌘`-click, or `⇧`-click for a range in the list |
-| Quick Look | `Space` |
-| Move to Trash, put back | `⌘⌫` then `⌘Z` |
-| Show one kind of file | Click it on the left |
-| Find by name | `⌘F` |
-| Scan again | `⌘R` |
-
-Or drop a folder on the window.
+| Look into a folder | Double-click, pinch, or <kbd>⌘</kbd> <kbd>↓</kbd> |
+| Go back or forward | <kbd>⌘</kbd> <kbd>[</kbd> or <kbd>⌘</kbd> <kbd>]</kbd> |
+| Go up one folder | <kbd>⌘</kbd> <kbd>↑</kbd> |
+| Find by name | <kbd>⌘</kbd> <kbd>F</kbd> |
+| Show only one kind of file | Click the kind on the left |
+| Select more than one | <kbd>⌘</kbd>-click, or <kbd>⇧</kbd>-click in the list |
+| Quick Look | <kbd>Space</kbd> |
+| Move to Trash | <kbd>⌘</kbd> <kbd>⌫</kbd> |
+| Put it back | <kbd>⌘</kbd> <kbd>Z</kbd> |
+| Scan again | <kbd>⌘</kbd> <kbd>R</kbd> |
+| Scan another folder | <kbd>⌘</kbd> <kbd>O</kbd>, or drop it on the window |
 
 ## It won't eat your files
 
@@ -86,7 +87,7 @@ Files in the Trash are gone once you empty it, so look before you do. There is n
 
 ## Fast
 
-| | 1.1 million items | 2.7 million items |
+| Scan time | 1.1 million items | 2.7 million items |
 |---|---|---|
 | **Leafblower 2** | **1.5 s** | **5.6 s** |
 | Leafblower 1 (Swift) | 5.9 s | 15.1 s |
@@ -126,7 +127,7 @@ flowchart LR
   app -- "move, put back" --> trash["trash<br><small>rules and checks</small>"] --> mac["mac<br><small>AppKit</small>"]
 ```
 
-| `src/` | |
+| In `src/` | What it does |
 |---|---|
 | `disk` `scan` `tree` | Read folders, in parallel, into one array |
 | `kind` `layout` | What a file is, and where its tile goes |
