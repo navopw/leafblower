@@ -101,6 +101,14 @@ fn Desk.place_tips(mut d: Desk) needs { leafblower.mac.Native } {
     for t in tips() { if d.scene.rect_of(t.0) is .Some(r) { leafblower.mac.tip(r.x, r.y, r.w, r.h, t.1) } }
 }
 
+/// Two arrows where a column can be dragged, and for as long as it is.
+fn Desk.shape_pointer(mut d: Desk) needs { ui.WindowHost } {
+    let at = d.scene.hovered()
+    let is_on_edge = d.scene.is_dragging()
+    for id in grips() { is_on_edge = is_on_edge || id == at }
+    let _ = d.sh.set_cursor(if is_on_edge { .ResizeEW } else { .Default })
+}
+
 pub fn App.resize(mut a: App, w: f32, h: f32) {
     if w <= 0.0 || h <= 0.0 || (w == a.w && h == a.h) { return }
     a.w = w
@@ -192,6 +200,7 @@ fn run_loop(
         if commands != menu { menu = commands; leafblower.mac.enable(commands) }
         d.frame(is_moving)
         d.place_tips()
+        d.shape_pointer()
 
         let wait: u64 = if !d.app.wants.is_empty() { 0 } else if is_moving || d.scene.wants_frame_now() { 16 }
             else if d.app.phase == .Scanning { 40 } else if !(d.app.toast is .None) { 500 } else { 2000 }
@@ -222,13 +231,21 @@ fn run_loop(
 priv fn App.recall(mut a: App) needs { leafblower.mac.Native } {
     a.shows_places = leafblower.mac.setting(.ShowsPlaces, 1) != 0
     a.shows_list = leafblower.mac.setting(.ShowsList, 1) != 0
-    a.list_w = leafblower.mac.setting(.ListWidth, LIST.to_i32()).to_f32()
+    a.side_w = dragged(.SidebarWidth, SIDEBAR)
+    a.list_w = dragged(.ListWidth, LIST)
 }
 
 priv fn App.remember(a: App) needs { leafblower.mac.Native } {
     leafblower.mac.set_setting(.ShowsPlaces, if a.shows_places { 1 } else { 0 })
     leafblower.mac.set_setting(.ShowsList, if a.shows_list && !a.is_list_lent { 1 } else { 0 })
-    leafblower.mac.set_setting(.ListWidth, a.list_w.to_i32())
+    leafblower.mac.set_setting(.SidebarWidth, if a.side_w == SIDEBAR { 0 } else { a.side_w.to_i32() })
+    leafblower.mac.set_setting(.ListWidth, if a.list_w == LIST { 0 } else { a.list_w.to_i32() })
+}
+
+/// 0 stands for the width that the app comes with, so that a later version can change it.
+priv fn dragged(s: leafblower.mac.Setting, usual: f32) -> f32 needs { leafblower.mac.Native } {
+    let w = leafblower.mac.setting(s, 0)
+    if w <= 0 { usual } else { std.num.clamp(w.to_f32(), COLUMN_LEAST, COLUMN_MOST) }
 }
 
 fn Desk.menu(mut d: Desk, c: leafblower.mac.Command) needs { ui.WindowHost, leafblower.mac.Native, leafblower.disk.Sys } {

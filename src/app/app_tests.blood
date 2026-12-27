@@ -40,6 +40,17 @@ fn Test.click(mut t: Test, x: f32, y: f32) {
     t.draw()
 }
 
+fn Test.drag(mut t: Test, from: f32, y: f32, to: f32) {
+    t.scene.input_with(mut t.app, .Move { x: from, y }, draw, on)
+    t.scene.input_with(mut t.app, .Down { x: from, y }, draw, on)
+    for i in 1..5u64 {
+        t.scene.input_with(mut t.app, .Move { x: from + (to - from) * i.to_f32() / 4.0, y }, draw, on)
+        t.draw()
+    }
+    t.scene.input_with(mut t.app, .Up { x: to, y }, draw, on)
+    t.draw()
+}
+
 fn id_of(a: App, rel: str) -> u32 { leafblower.scan.test_find(a.tree, rel) }
 
 test "clicking the map selects, and keys walk the list and the folders" {
@@ -257,6 +268,15 @@ test "a resize from inside AppKit's own loop redraws the whole window" {
             let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: (1200 - step * 8) * 16, b: (800 - step * 6) * 16, t_ns: std.perf.now_ns() }
             assert live_cb(host, ev, id) == 1
         }
+        let after: Desk = std.hot.box_into_inner<Desk>(id)
+        // On the edge of a column the pointer says that it can be dragged.
+        for at in [(0.5f32, false), (0.0, true), (1.0, true), (0.5, false)] {
+            let m = after.app.map()
+            after.scene.input_with(mut after.app, .Move { x: m.x - 3.0 + (m.w + 6.0) * at.0, y: 200.0 }, draw, on)
+            after.shape_pointer()
+            assert (after.sh.cursor == .ResizeEW) == at.1
+        }
+        let id = std.hot.box_new<Desk>(move after)
         assert live_cb(host, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: 0, b: 0, t_ns: 0 }, id) == 0
         assert live_cb(host, ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: 0, b: 0, t_ns: 0 }, 0) == 0
         let after: Desk = std.hot.box_into_inner<Desk>(id)
@@ -403,11 +423,14 @@ test "the map gets all the room that the columns leave" {
     assert a.map().x == 0.0 && a.map().w == 1280.0
     a.update(.Do(.Inspector))
     a.list_w = 5000.0
-    assert a.map().w == 1280.0 - LIST_MOST
-    // A narrow window takes the room from the list before the map gets too small.
+    assert a.map().w == 1280.0 - COLUMN_MOST
     a.update(.Do(.Sidebar))
-    a.resize(800.0, 540.0)
-    assert a.map().w >= MAP_LEAST && a.list_w == 5000.0
+    a.side_w = 5000.0
+    // Whatever was dragged, a narrow window leaves the map its room, and takes it from both.
+    for w in [1000.0f32, 900.0, 720.0] {
+        a.resize(w, 540.0)
+        assert a.map().w >= MAP_LEAST && a.left() >= COLUMN_LEAST && a.list_width() >= COLUMN_LEAST
+    }
 }
 
 test "a search borrows the list and the tab, and gives both back" {
@@ -487,5 +510,27 @@ test "text is readable on everything it lies on" {
         for ink in [l.text, l.quiet, l.faint] { assert contrast(ink, l.bg) >= 4.5 && contrast(ink, l.side) >= 4.5 }
         for k in leafblower.kind.ALL { assert contrast(white(1.0), l.kind(k)) >= 4.85 }
         for depth in 0..8u32 { assert contrast(l.quiet, group_fill(l, depth)) >= 4.5 }
+    }
+}
+
+test "both columns can be dragged, and stop where the map needs its room" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = Test.new(test_app(leafblower.disk.test_root(tmp)?)?)
+        // Taken anywhere on the strip, a column only moves as far as the pointer does.
+        t.drag(SIDEBAR - 5.0, 300.0, SIDEBAR + 55.0)
+        assert t.app.left() == SIDEBAR + 60.0 && t.app.map().x == SIDEBAR + 60.0
+        t.drag(1200.0 - LIST + 3.0, 300.0, 1200.0 - LIST - 37.0)
+        assert t.app.list_width() == LIST + 40.0
+        t.drag(t.app.left() - 2.0, 300.0, 1100.0)
+        assert t.app.map().w == MAP_LEAST && t.app.list_width() == LIST + 40.0
+        t.drag(t.app.left() - 2.0, 300.0, 3.0)
+        assert t.app.left() == COLUMN_LEAST
+        for id in grips() {
+            let .Some(r) = t.scene.rect_of(id) else { fail std.sys.IoError { path: "", kind: .NotFound } }
+            t.scene.input_with(mut t.app, .Move { x: r.x + r.w / 2.0, y: 300.0 }, draw, on)
+            assert t.scene.hovered() == id
+        }
     }
 }

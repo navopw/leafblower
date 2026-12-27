@@ -36,7 +36,7 @@ pub fn draw(a: App, mut v: ui.View<Msg>) {
 pub fn tips() -> [(ui.Id, str); 6] {
     let main = ui.key("root").child("body").child("main").child("toolbar")
     [
-        (ui.key("root").child("body").child("side").child("panel").child("top").child("hide"), "Hide the sidebar  ⌃⌘S"), (main.child("side").child("show"), "Show the sidebar  ⌃⌘S")
+        (ui.key("root").child("body").child("side").child("upper").child("panel").child("top").child("hide"), "Hide the sidebar  ⌃⌘S"), (main.child("side").child("show"), "Show the sidebar  ⌃⌘S")
         (main.child("nav").child("back"), "Back  ⌘["), (main.child("nav").child("forward"), "Forward  ⌘]")
         (main.child("more").child("again"), "Scan again  ⌘R"), (main.child("more").child("details"), "Show or hide the list  ⌥⌘I")
     ]
@@ -100,8 +100,8 @@ fn icon_button(l: Look, mut v: ui.View<Msg>, key: str, name: str, label: str, co
 enum Weight { Main, Danger, Plain }
 
 /// Heights of a regular button, and of one that stands on its own.
-const REGULAR: f32 = 24.0
-const TALL: f32 = 28.0
+const REGULAR: f32 = 26.0
+const TALL: f32 = 30.0
 
 fn button(l: Look, mut v: ui.View<Msg>, key: str, label: str, weight: Weight, high: f32, msg: Msg) {
     let (bg, fg) = match weight {
@@ -114,7 +114,7 @@ fn button(l: Look, mut v: ui.View<Msg>, key: str, label: str, weight: Weight, hi
         pad: ui.Insets.xy(if high == TALL { 14.0 } else { 10.0 }, 0.0)
     }))
     v.row(key, ui.Box { w: .Hug, h: .Fixed(high), align: .Center, justify: .Center, style: st }) { v =>
-        v.text("label", label, v.style(l.ink(if high == TALL { 13.0 } else { 12.0 }, ui.FACE_MEDIUM, fg)))
+        v.text("label", label, v.style(l.ink(DETAIL, ui.FACE_MEDIUM, fg)))
     }
     on_press(mut v, msg)
 }
@@ -139,37 +139,64 @@ fn fitted(mut v: ui.View<Msg>, text: str, wide: f32, f: ui.Font) -> str {
 // ---- Sidebar
 
 fn sidebar(a: App, l: Look, mut v: ui.View<Msg>) {
-    v.row("side", ui.Box { w: .Fixed(SIDEBAR), h: .Fill, style: v.style(ui.Style { bg: .Some(l.side) }) }) { v =>
-        v.col("panel", ui.Box { w: .Fill, h: .Fill }) { v =>
-            // Next to the window's own three buttons.
-            v.row("top", ui.Box { h: .Fixed(TOOLBAR), align: .Center, justify: .End, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { v =>
-                icon_button(l, mut v, "hide", "sidebar.left", "Hide sidebar", .Rounded, true, .Do(.Sidebar))
-            }
-            // A small window has less room than there are places and kinds.
-            v.scroll("scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { v =>
-                heading(l, mut v, "places", "Places")
-                let here = a.place()
-                for i in 0..a.places.len() {
-                    let p = a.places[i]
-                    let is_here = here == .Some(i)
-                    v.row_at("place", i, ui.Box { h: .Fixed(26.0), gap: 7.0, align: .Center, style: side_row(l, mut v, is_here) }) { v =>
-                        symbol(mut v, "icon", p.symbol, 18.0, 12.5, if is_here { l.accent } else { l.quiet })
-                        v.text_box("name", p.name, .Fill, .Fixed(17.0), v.style(l.ink(13.0, ui.FACE_REGULAR, l.text)))
-                    }
-                    on_press(mut v, .Place(i))
-                }
-                v.row("other", ui.Box { h: .Fixed(26.0), gap: 7.0, align: .Center, style: side_row(l, mut v, false) }) { v =>
-                    symbol(mut v, "icon", "plus", 18.0, 11.5, l.quiet)
-                    v.text_box("name", "Choose Folder…", .Fill, .Fixed(17.0), v.style(l.ink(13.0, ui.FACE_REGULAR, l.quiet)))
-                }
-                on_press(mut v, .Do(.Open))
-                if a.phase == .Ready { kinds(a, l, mut v) }
-            }
-            gauge(a, l, mut v)
+    v.col("side", ui.Box { w: .Fixed(a.left()), h: .Fill, style: v.style(ui.Style { bg: .Some(l.side) }) }) { v =>
+        v.row("upper", ui.Box { w: .Fill, h: .Fill }) { v =>
+            panel(a, l, mut v)
+            v.row("edge", ui.Box { w: .Fixed(GRIP), h: .Fill, justify: .End, style: grip(l, mut v) }) { v => upright(l, mut v, "line") }
+            // From where it was taken, so that it does not jump to the pointer.
+            v.on_drag { e => if e.kind is .Start | .Move { .Some(.SideEdge(e.x + e.rect.x + e.rect.w - e.start_x)) } else { .None } }
         }
-        upright(l, mut v, "edge")
+        if a.capacity.total > 0 {
+            v.row("lower", ui.Box { h: .Fixed(BAR) }) { v =>
+                gauge(a, l, mut v)
+                upright(l, mut v, "line")
+            }
+        }
     }
 }
+
+fn panel(a: App, l: Look, mut v: ui.View<Msg>) {
+    v.col("panel", ui.Box { w: .Fill, h: .Fill }) { v =>
+        // Next to the window's own three buttons.
+        v.row("top", ui.Box { h: .Fixed(TOOLBAR), align: .Center, justify: .End, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 1.0, bottom: 0.0, specified: true } }) }) { v =>
+            icon_button(l, mut v, "hide", "sidebar.left", "Hide sidebar", .Rounded, true, .Do(.Sidebar))
+        }
+        // A small window has less room than there are places and kinds.
+        v.scroll("scroll", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 1.0, bottom: 0.0, specified: true } }) }) { v =>
+            heading(l, mut v, "places", "Places")
+            let here = a.place()
+            for i in 0..a.places.len() {
+                let p = a.places[i]
+                let is_here = here == .Some(i)
+                v.row_at("place", i, ui.Box { h: .Fixed(PLACE), gap: 8.0, align: .Center, style: side_row(l, mut v, is_here) }) { v =>
+                    symbol(mut v, "icon", p.symbol, 20.0, 14.0, if is_here { l.accent } else { l.quiet })
+                    v.text_box("name", p.name, .Fill, .Fixed(18.0), v.style(l.ink(BODY, ui.FACE_REGULAR, l.text)))
+                }
+                on_press(mut v, .Place(i))
+            }
+            v.row("other", ui.Box { h: .Fixed(PLACE), gap: 8.0, align: .Center, style: side_row(l, mut v, false) }) { v =>
+                symbol(mut v, "icon", "plus", 20.0, 13.0, l.quiet)
+                v.text_box("name", "Choose Folder…", .Fill, .Fixed(18.0), v.style(l.ink(BODY, ui.FACE_REGULAR, l.quiet)))
+            }
+            on_press(mut v, .Do(.Open))
+            if a.phase == .Ready { kinds(a, l, mut v) }
+        }
+    }
+}
+
+/// How wide the strip is that a column is dragged by. The hairline alone would be hard to hit.
+const GRIP: f32 = 7.0
+
+fn grip(l: Look, mut v: ui.View<Msg>) -> ui.StyleId { v.style(ui.Style { bg: .Some(ui.Color.clear()), hover_bg: .Some(l.press), pressed_bg: .Some(l.press) }) }
+
+/// The two strips, for the pointer that says so.
+pub fn grips() -> [ui.Id; 2] {
+    let body = ui.key("root").child("body")
+    [body.child("side").child("upper").child("edge"), body.child("main").child("middle").child("list").child("edge")]
+}
+
+const PLACE: f32 = 30.0
+const KIND: f32 = 28.0
 
 fn side_row(l: Look, mut v: ui.View<Msg>, is_on: bool) -> ui.StyleId {
     v.style(l.reachable(ui.Style {
@@ -179,21 +206,21 @@ fn side_row(l: Look, mut v: ui.View<Msg>, is_on: bool) -> ui.StyleId {
 }
 
 fn heading(l: Look, mut v: ui.View<Msg>, key: str, text: str) {
-    v.text(key, text, v.style(ui.Style { pad: ui.Insets { left: 7.0, top: 4.0, right: 7.0, bottom: 4.0, specified: true }, ..l.ink(11.0, ui.FACE_SEMIBOLD, l.faint) }))
+    v.text(key, text, v.style(ui.Style { pad: ui.Insets { left: 7.0, top: 4.0, right: 7.0, bottom: 6.0, specified: true }, ..l.ink(SMALL, ui.FACE_SEMIBOLD, l.faint) }))
 }
 
 /// What the current folder is made of: the key to the colours of the map. A click keeps one bright.
 fn kinds(a: App, l: Look, mut v: ui.View<Msg>) {
-    v.spacer("above", .Fill, .Fixed(12.0))
+    v.spacer("above", .Fill, .Fixed(18.0))
     heading(l, mut v, "kinds", "Kinds")
     for k in leafblower.kind.ALL {
         let bytes = a.insight.bytes[k.index()]
         if bytes == 0 { continue }
         let is_on = a.filter == .Some(k)
-        v.row_at("kind", k.index(), ui.Box { h: .Fixed(24.0), gap: 7.0, align: .Center, style: side_row(l, mut v, is_on) }) { v =>
-            v.row("box", ui.Box { w: .Fixed(18.0), justify: .Center }) { v => v.rect("dot", ui.Box { w: .Fixed(11.0), h: .Fixed(11.0), style: v.style(ui.Style { radius: 2.0, bg: .Some(l.kind(k)), border_w: 0.5, border: .Some(l.line) }) }) }
-            v.text_box("name", k.label(), .Fill, .Fixed(16.0), v.style(l.ink(12.5, ui.FACE_REGULAR, l.text)))
-            v.text("size", leafblower.format.size(bytes), v.style(l.ink(11.5, ui.FACE_REGULAR, l.quiet)))
+        v.row_at("kind", k.index(), ui.Box { h: .Fixed(KIND), gap: 8.0, align: .Center, style: side_row(l, mut v, is_on) }) { v =>
+            v.row("box", ui.Box { w: .Fixed(20.0), justify: .Center }) { v => v.rect("dot", ui.Box { w: .Fixed(13.0), h: .Fixed(13.0), style: v.style(ui.Style { radius: 2.0, bg: .Some(l.kind(k)), border_w: 0.5, border: .Some(l.line) }) }) }
+            v.text_box("name", k.label(), .Fill, .Fixed(18.0), v.style(l.ink(BODY, ui.FACE_REGULAR, l.text)))
+            v.text("size", leafblower.format.size(bytes), v.style(l.figures(l.quiet)))
         }
         on_press(mut v, .Filter(k))
         v.describe_click_label("Show only ${k.label()}")
@@ -203,15 +230,14 @@ fn kinds(a: App, l: Look, mut v: ui.View<Msg>) {
 /// How full the disk is, level with the bar next to it.
 fn gauge(a: App, l: Look, mut v: ui.View<Msg>) {
     let c = a.capacity
-    if c.total == 0 { return }
     let part = (c.total - std.num.min(c.available, c.total)).to_f32() / c.total.to_f32()
     v.col("gauge", ui.Box { h: .Fixed(BAR) }) { v =>
         v.row("track", ui.Box { h: .Fixed(3.0), style: v.style(ui.Style { bg: .Some(l.press) }) }) { v =>
-            v.rect("used", ui.Box { w: .Fixed((SIDEBAR - 1.0) * part), h: .Fill, style: v.style(ui.Style { bg: .Some(if part > 0.93 { l.danger } else { l.accent }) }) })
+            v.rect("used", ui.Box { w: .Fixed((a.left() - 1.0) * part), h: .Fill, style: v.style(ui.Style { bg: .Some(if part > 0.93 { l.danger } else { l.accent }) }) })
         }
         v.row("words", ui.Box { h: .Fill, align: .Center, gap: 5.0, style: v.style(ui.Style { pad: ui.Insets.xy(15.0, 0.0) }) }) { v =>
-            v.text("free", "${leafblower.format.size(c.available)} free", v.style(l.ink(11.5, ui.FACE_MEDIUM, l.text)))
-            v.text("total", "of ${leafblower.format.size(c.total)}", v.style(l.ink(11.5, ui.FACE_REGULAR, l.quiet)))
+            v.text("free", "${leafblower.format.size(c.available)} free", v.style(l.ink(DETAIL, ui.FACE_SEMIBOLD, l.text)))
+            v.text("total", "of ${leafblower.format.size(c.total)}", v.style(l.ink(DETAIL, ui.FACE_REGULAR, l.quiet)))
         }
     }
 }
@@ -223,14 +249,14 @@ fn welcome(a: App, l: Look, mut v: ui.View<Msg>) {
         leaf(l, mut v, if a.is_calm { 1.0 } else { a.leaf })
         v.spacer("s0", .Fill, .Fixed(10.0))
         v.text("title", "What fills your disk?", v.style(ui.Style { font: ui.Font.aligned(24.0, ui.FACE_SEMIBOLD, .Center), color: .Some(l.text) }))
-        v.text("sub", if a.shows_places { "Pick a place on the left, or drop a folder here." } else { "Drop a folder here, or choose one." }, v.style(ui.Style { font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center), color: .Some(l.quiet) }))
+        v.text("sub", if a.shows_places { "Pick a place on the left, or drop a folder here." } else { "Drop a folder here, or choose one." }, v.style(ui.Style { font: ui.Font.aligned(BODY, ui.FACE_REGULAR, .Center), color: .Some(l.quiet) }))
         v.spacer("s1", .Fill, .Fixed(8.0))
         v.row("go", ui.Box { w: .Hug, gap: 8.0 }) { v =>
             button(l, mut v, "pick", "Choose Folder…", .Plain, TALL, .Do(.Open))
             button(l, mut v, "home", "Scan Home Folder", .Main, TALL, .Do(.Home))
         }
         // Holds its place, so that nothing moves when a scan fails.
-        v.text("failure", if a.failure.is_empty() { " " } else { a.failure }, v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center), color: .Some(l.danger), pad: ui.Insets.all(6.0) }))
+        v.text("failure", if a.failure.is_empty() { " " } else { a.failure }, v.style(ui.Style { font: ui.Font.aligned(DETAIL, ui.FACE_REGULAR, .Center), color: .Some(l.danger), pad: ui.Insets.all(6.0) }))
         v.spacer("s2", .Fill, .Fixed(TOOLBAR - BAR))
     }
 }
@@ -260,7 +286,7 @@ fn toolbar(a: App, l: Look, mut v: ui.View<Msg>) {
         v.col("title", ui.Box { w: .Fill }) { v =>
             crumbs(a, l, mut v)
             let facts = if a.tree.is_empty() { "Scanning…" } else if ready { "${leafblower.format.size(a.tree.node(a.at).size)}, ${leafblower.format.items(a.tree.node(a.at).items.to_u64())}" } else { "${leafblower.format.size(a.scan_bytes)}, ${leafblower.format.items(a.scan_items)} so far" }
-            v.text_box("facts", facts, .Fill, .Fixed(14.0), v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0), ..l.ink(11.0, ui.FACE_REGULAR, l.quiet) }))
+            v.text_box("facts", facts, .Fill, .Fixed(15.0), v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0), ..l.ink(SMALL, ui.FACE_REGULAR, l.quiet) }))
         }
         if ready {
             let find = v.style(ui.Style { pad: ui.Insets { left: 11.0, top: 0.0, right: 6.0, bottom: 0.0, specified: true }, ..l.capsule() })
@@ -268,7 +294,7 @@ fn toolbar(a: App, l: Look, mut v: ui.View<Msg>) {
                 symbol(mut v, "glass", "magnifyingglass", 16.0, 12.5, l.quiet)
                 let clear = ui.Color.clear()
                 let field = v.style(ui.Style {
-                    bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), font: font(13.0, ui.FACE_REGULAR)
+                    bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), font: l.ink(BODY, ui.FACE_REGULAR, l.text).font
                     color: .Some(if a.query.is_empty() { l.faint } else { l.text }), pad: ui.Insets.xy(4.0, 0.0)
                 })
                 v.field(SEARCH, "Find by name", a.query, ui.FieldSpec { w: .Fill, h: .Fixed(GROUP), style: field }) { move q => .Query(move q) }
@@ -286,13 +312,13 @@ fn toolbar(a: App, l: Look, mut v: ui.View<Msg>) {
 fn crumbs(a: App, l: Look, mut v: ui.View<Msg>) {
     if a.tree.is_empty() {
         // A scan has just begun.
-        v.text_box("root", root_name(a), .Fill, .Fixed(18.0), v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0), ..l.ink(13.0, ui.FACE_SEMIBOLD, l.text) }))
+        v.text_box("root", root_name(a), .Fill, .Fixed(18.0), v.style(ui.Style { pad: ui.Insets.xy(5.0, 0.0), ..l.ink(BODY, ui.FACE_SEMIBOLD, l.text) }))
         return
     }
     let chain = a.tree.ancestry(a.at)
     let room = a.w - a.left() - 118.0 - (if a.shows_places { 0.0 } else { 128.0 }) - (if a.phase == .Ready { 86.0 + find_width(a) } else { 0.0 })
     let last = chain.len() - 1
-    let f = font(13.0, ui.FACE_SEMIBOLD)
+    let f = font(BODY, ui.FACE_SEMIBOLD)
     v.row("crumbs", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, style: v.style(ui.Style { clip_children: true }) }) { v =>
         let from: u64 = 0
         let total: f32 = 0.0
@@ -326,7 +352,7 @@ fn crumb(a: App, l: Look, mut v: ui.View<Msg>, id: u32, name: str, is_last: bool
     let over: Option<ui.Color> = if is_link { .Some(l.hover) } else { .None }
     let st = v.style(l.reachable(ui.Style { radius: 4.0, pad: ui.Insets.xy(5.0, 0.0), bg: .Some(ui.Color.clear()), hover_bg: over, pressed_bg: over }))
     v.row_at("crumb", id.to_u64(), ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: st }) { v =>
-        v.text("name", name, v.style(l.ink(13.0, if is_last { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if is_last { l.text } else { l.quiet })))
+        v.text("name", name, v.style(l.ink(BODY, if is_last { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if is_last { l.text } else { l.quiet })))
     }
     if is_link { on_press(mut v, .Go(id)) }
 }
@@ -340,7 +366,7 @@ fn map(a: App, l: Look, mut v: ui.View<Msg>) {
         if !v.is_probe { paint_map(a, l, mut v) }
         if a.phase == .Ready && a.tiles.is_empty() {
             v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { v =>
-                v.label_styled("Nothing in here takes up space", v.style(l.ink(13.0, ui.FACE_REGULAR, l.quiet)))
+                v.label_styled("Nothing in here takes up space", v.style(l.ink(DETAIL, ui.FACE_REGULAR, l.quiet)))
             }
         } else {
             // The handler below needs something to sit on.
@@ -395,14 +421,14 @@ fn bar(a: App, l: Look, mut v: ui.View<Msg>) {
 
 fn access(l: Look, mut v: ui.View<Msg>) {
     symbol(mut v, "lock", "lock", 16.0, 12.5, l.warn)
-    v.text_box("text", "Some folders are hidden. With Full Disk Access, Leafblower can also count Mail, Messages and other apps’ data.", .Fill, .Hug, v.style(l.ink(12.0, ui.FACE_REGULAR, l.quiet)))
+    v.text_box("text", "Some folders are hidden. With Full Disk Access, Leafblower can also count Mail, Messages and other apps’ data.", .Fill, .Hug, v.style(l.ink(DETAIL, ui.FACE_REGULAR, l.quiet)))
     button(l, mut v, "allow", "Allow…", .Plain, REGULAR, .Settings)
 }
 
 fn scanning(a: App, l: Look, mut v: ui.View<Msg>) {
     ui.kit.spinner(mut v, "spin", 14.0, l.accent)
-    let quiet = l.ink(12.0, ui.FACE_REGULAR, l.quiet)
-    v.text_box("where", fitted(mut v, leafblower.format.tilde(a.scan_near, a.home), a.w - a.left() - 180.0, quiet.font), .Fill, .Fixed(16.0), v.style(quiet))
+    let quiet = l.ink(DETAIL, ui.FACE_REGULAR, l.quiet)
+    v.text_box("where", fitted(mut v, leafblower.format.tilde(a.scan_near, a.home), a.w - a.left() - 180.0, quiet.font), .Fill, .Fixed(17.0), v.style(quiet))
     v.text("time", "${(a.now_ns - std.num.min(a.scan_since_ns, a.now_ns)) / 1_000_000_000} s", v.style(quiet))
     button(l, mut v, "stop", "Stop", .Plain, REGULAR, .Stop)
 }
@@ -412,7 +438,7 @@ fn scanning(a: App, l: Look, mut v: ui.View<Msg>) {
 fn readout(a: App, l: Look, mut v: ui.View<Msg>, room: f32) {
     let id = if a.hover is .Some(h) && a.tree.exists(h) { h } else { a.at }
     let n = a.tree.node(id)
-    let quiet = l.ink(12.0, ui.FACE_REGULAR, l.quiet)
+    let quiet = l.ink(DETAIL, ui.FACE_REGULAR, l.quiet)
     let facts = ""
     let when = leafblower.format.ago(n.mtime_ns, a.wall_ns)
     if n.is_dir() { facts = leafblower.format.items(n.items.to_u64()) }
@@ -425,17 +451,17 @@ fn readout(a: App, l: Look, mut v: ui.View<Msg>, room: f32) {
     if a.hover is .None && a.selection.is_empty() && a.at == 0 && a.back.is_empty() && a.forward.is_empty() { facts = "Click to select, double-click to look inside" }
     let facts_w = v.measure_text(facts, quiet.font)
     // The path matters more than the facts about it.
-    let has_facts = room - 90.0 - facts_w > 180.0
-    let wide = room - 90.0 - (if has_facts { facts_w + 10.0 } else { 0.0 })
-    v.text_box("size", leafblower.format.size(n.size), .Fixed(62.0), .Fixed(16.0), v.style(l.ink(12.0, ui.FACE_SEMIBOLD, l.text)))
-    v.text_box("where", fitted(mut v, leafblower.format.tilde(std.text.from_utf8_lossy(a.tree.path(id)), a.home), std.num.max(wide, 40.0), quiet.font), .Fill, .Fixed(16.0), v.style(quiet))
-    if has_facts { v.text("facts", facts, v.style(if is_unread { l.ink(12.0, ui.FACE_REGULAR, l.warn) } else { l.ink(12.0, ui.FACE_REGULAR, l.faint) })) }
+    let has_facts = room - 98.0 - facts_w > 180.0
+    let wide = room - 98.0 - (if has_facts { facts_w + 10.0 } else { 0.0 })
+    v.text_box("size", leafblower.format.size(n.size), .Fixed(68.0), .Fixed(17.0), v.style(l.ink(DETAIL, ui.FACE_SEMIBOLD, l.text)))
+    v.text_box("where", fitted(mut v, leafblower.format.tilde(std.text.from_utf8_lossy(a.tree.path(id)), a.home), std.num.max(wide, 40.0), quiet.font), .Fill, .Fixed(17.0), v.style(quiet))
+    if has_facts { v.text("facts", facts, v.style(if is_unread { l.ink(DETAIL, ui.FACE_REGULAR, l.warn) } else { l.ink(DETAIL, ui.FACE_REGULAR, l.faint) })) }
 }
 
 /// What the three buttons and the space around them need.
-const TRAY_BUTTONS: f32 = 328.0
+const TRAY_BUTTONS: f32 = 354.0
 
-fn tray_width(a: App, room: f32) -> f32 { std.num.clamp(room * 0.55, TRAY_BUTTONS + 170.0, TRAY_BUTTONS + 300.0) }
+fn tray_width(a: App, room: f32) -> f32 { std.num.clamp(room * 0.55, TRAY_BUTTONS + 160.0, TRAY_BUTTONS + 320.0) }
 
 /// The selection, and what can be done with it.
 fn tray(a: App, l: Look, mut v: ui.View<Msg>, wide: f32) {
@@ -443,8 +469,8 @@ fn tray(a: App, l: Look, mut v: ui.View<Msg>, wide: f32) {
         upright(l, mut v, "edge")
         let n = a.selection.len()
         let size = leafblower.format.size(a.selected_bytes())
-        let quiet = l.ink(12.0, ui.FACE_REGULAR, l.quiet)
-        let strong = l.ink(12.0, ui.FACE_SEMIBOLD, l.text)
+        let quiet = l.ink(DETAIL, ui.FACE_REGULAR, l.quiet)
+        let strong = l.ink(DETAIL, ui.FACE_SEMIBOLD, l.text)
         let name_w = wide - TRAY_BUTTONS - v.measure_text(size, quiet.font) - 24.0
         let what = if n == 1 { fitted(mut v, a.tree.name(a.selection[0]), name_w, strong.font) } else { "${leafblower.format.count(n)} selected" }
         v.row("words", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) }) { v =>
@@ -458,15 +484,15 @@ fn tray(a: App, l: Look, mut v: ui.View<Msg>, wide: f32) {
 }
 
 /// The icon, both buttons and the space between them.
-const TOAST_REST: f32 = 130.0
+const TOAST_REST: f32 = 136.0
 
-fn toast_width(a: App, t: Toast, mut v: ui.View<Msg>) -> f32 { v.measure_text(t.text, font(12.0, ui.FACE_REGULAR)) + TOAST_REST }
+fn toast_width(a: App, t: Toast, mut v: ui.View<Msg>) -> f32 { v.measure_text(t.text, font(DETAIL, ui.FACE_REGULAR)) + TOAST_REST }
 
 fn toast(a: App, t: Toast, l: Look, mut v: ui.View<Msg>, room: f32) {
     v.row("toast", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0 }) { v =>
         symbol(mut v, "icon", if t.is_error { "exclamationmark.triangle.fill" } else { "checkmark" }, 16.0, 12.0, if t.is_error { l.warn } else { l.accent })
         // Reasons can be long, and there is room for two lines. A line never breaks at its very end.
-        let ink = l.ink(12.0, ui.FACE_REGULAR, l.text)
+        let ink = l.ink(DETAIL, ui.FACE_REGULAR, l.text)
         v.text_box("text", fitted(mut v, t.text, (room - TOAST_REST) * 1.8, ink.font), .Fill, .Hug, v.style(ink))
         if t.can_undo && a.has_undo() { button(l, mut v, "undo", "Undo", .Plain, REGULAR, .Undo) }
         icon_button(l, mut v, "close", "xmark", "Close", .Rounded, true, .CloseToast)
@@ -478,9 +504,8 @@ fn toast(a: App, t: Toast, l: Look, mut v: ui.View<Msg>, room: f32) {
 
 fn list(a: App, l: Look, mut v: ui.View<Msg>) {
     v.row("list", ui.Box { w: .Fixed(a.list_width()), h: .Fill }) { v =>
-        // The whole strip can be dragged, not only the hairline.
-        v.row("edge", ui.Box { w: .Fixed(6.0), h: .Fill }) { v => upright(l, mut v, "line") }
-        v.on_drag { e => if e.kind is .Start | .Move { .Some(.ListEdge(e.x)) } else { .None } }
+        v.row("edge", ui.Box { w: .Fixed(GRIP), h: .Fill, style: grip(l, mut v) }) { v => upright(l, mut v, "line") }
+        v.on_drag { e => if e.kind is .Start | .Move { .Some(.ListEdge(e.x + e.rect.x - e.start_x)) } else { .None } }
         v.col("panel", ui.Box { w: .Fill, h: .Fill }) { v =>
             if a.tab is .Found { found(a, l, mut v) } else { tabs(a, l, mut v) }
             if a.tab is .Rebuildable { rebuildable(a, l, mut v) }
@@ -489,18 +514,18 @@ fn list(a: App, l: Look, mut v: ui.View<Msg>) {
     }
 }
 
-const TABS: f32 = 24.0
+const TABS: f32 = 28.0
 
 /// Search results take the place of the tabs for as long as there is something to look for.
 fn found(a: App, l: Look, mut v: ui.View<Msg>) {
     let is_empty = a.rows.is_empty()
     v.row("found", ui.Box { h: .Fixed(TABS + 16.0), align: .Center, style: v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0) }) }) { v =>
-        v.text_box("text", if is_empty { "Nothing found" } else { "${leafblower.format.items(a.found_total)} found" }, .Fill, .Fixed(16.0), v.style(l.ink(12.0, ui.FACE_SEMIBOLD, l.text)))
+        v.text_box("text", if is_empty { "Nothing found" } else { "${leafblower.format.items(a.found_total)} found" }, .Fill, .Fixed(17.0), v.style(l.ink(DETAIL, ui.FACE_SEMIBOLD, l.text)))
     }
     if is_empty {
         let chain = a.tree.ancestry(a.at)
         let wider = if a.at == 0 { "" } else { " Go up to search more." }
-        v.text_box("why", "No name in “${crumb_name(a, chain, chain.len() - 1)}” contains “${a.query}”.$wider", .Fill, .Hug, v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), ..l.ink(11.5, ui.FACE_REGULAR, l.quiet) }))
+        v.text_box("why", "No name in “${crumb_name(a, chain, chain.len() - 1)}” contains “${a.query}”.$wider", .Fill, .Hug, v.style(ui.Style { pad: ui.Insets.xy(8.0, 0.0), ..l.ink(DETAIL, ui.FACE_REGULAR, l.quiet) }))
     }
 }
 
@@ -520,7 +545,7 @@ fn tab(a: App, l: Look, mut v: ui.View<Msg>, key: str, label: str, t: Tab) {
     let on_bg = l.fill(if l.is_dark { 0.24 } else { 0.17 })
     let st = v.style(l.reachable(ui.Style { radius: CORNER, bg: .Some(if is_on { on_bg } else { ui.Color.clear() }), hover_bg: .Some(if is_on { on_bg } else { l.hover }), pressed_bg: .Some(on_bg) }))
     v.row(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: st }) { v =>
-        v.text("label", label, v.style(ui.Style { font: ui.Font.aligned(11.0, if is_on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center), color: .Some(if is_on { l.text } else { l.quiet }) }))
+        v.text("label", label, v.style(ui.Style { font: ui.Font.aligned(DETAIL, if is_on { ui.FACE_SEMIBOLD } else { ui.FACE_MEDIUM }, .Center), color: .Some(if is_on { l.text } else { l.quiet }) }))
     }
     on_press(mut v, .Pick(t))
     v.describe_radio(is_on)
@@ -528,12 +553,12 @@ fn tab(a: App, l: Look, mut v: ui.View<Msg>, key: str, label: str, t: Tab) {
 
 /// What this list is about, and a way to take all of it.
 fn rebuildable(a: App, l: Look, mut v: ui.View<Msg>) {
-    let quiet = v.style(l.ink(11.5, ui.FACE_REGULAR, l.quiet))
+    let quiet = v.style(l.ink(DETAIL, ui.FACE_REGULAR, l.quiet))
     v.col("about", ui.Box { gap: 8.0, style: v.style(ui.Style { pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0, specified: true } }) }) { v =>
         if a.rows.is_empty() { v.text_box("text", if a.at == 0 { "No caches or build output here." } else { "No caches or build output here. Go up to look at more folders." }, .Fill, .Hug, quiet); return }
         v.text_box("text", "Caches and build output that your tools can make again.", .Fill, .Hug, quiet)
         v.row("all", ui.Box { align: .Center }) { v =>
-            v.text_box("sum", leafblower.format.size(a.insight.rebuildable_bytes), .Fill, .Fixed(17.0), v.style(l.ink(13.0, ui.FACE_SEMIBOLD, l.text)))
+            v.text_box("sum", leafblower.format.size(a.insight.rebuildable_bytes), .Fill, .Fixed(17.0), v.style(l.ink(DETAIL, ui.FACE_SEMIBOLD, l.text)))
             button(l, mut v, "pick", "Select All", .Plain, REGULAR, .All)
         }
     }
@@ -542,19 +567,19 @@ fn rebuildable(a: App, l: Look, mut v: ui.View<Msg>) {
 fn rows(a: App, l: Look, mut v: ui.View<Msg>) {
     // The arrow keys can leave the visible part; a scroll area keeps its place by its name.
     v.scroll("rows-${a.at}-${tab_index(a.tab)}", ui.Box { w: .Fill, h: .Fill, gap: 1.0, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 6.0, specified: true } }) }) { v =>
-        if a.tab is .Largest && a.rows.is_empty() { v.text("none", "No files of this kind here", v.style(ui.Style { pad: ui.Insets.all(8.0), ..l.ink(11.5, ui.FACE_REGULAR, l.quiet) })) }
+        if a.tab is .Largest && a.rows.is_empty() { v.text("none", "No files of this kind here", v.style(ui.Style { pad: ui.Insets.all(8.0), ..l.ink(DETAIL, ui.FACE_REGULAR, l.quiet) })) }
         for id in a.rows { row(a, l, mut v, id) }
         if a.rows_total > a.rows.len() {
-            v.text("more", "and ${leafblower.format.count(a.rows_total - a.rows.len())} smaller", v.style(ui.Style { pad: ui.Insets.all(8.0), ..l.ink(11.5, ui.FACE_REGULAR, l.faint) }))
+            v.text("more", "and ${leafblower.format.count(a.rows_total - a.rows.len())} smaller", v.style(ui.Style { pad: ui.Insets.all(8.0), ..l.ink(DETAIL, ui.FACE_REGULAR, l.faint) }))
         }
     }
 }
 
 fn tab_index(t: Tab) -> u64 { match t { .Contents => 0, .Largest => 1, .Rebuildable => 2, .Found => 3 } }
 
-const ROW: f32 = 26.0
+const ROW: f32 = 30.0
 /// Rows that also say where the item is.
-const TALL_ROW: f32 = 38.0
+const TALL_ROW: f32 = 46.0
 
 fn row(a: App, l: Look, mut v: ui.View<Msg>, id: u32) {
     let n = a.tree.node(id)
@@ -563,18 +588,18 @@ fn row(a: App, l: Look, mut v: ui.View<Msg>, id: u32) {
     let (quiet, faint) = if is_picked { (ui.Color.over_srgb(picked_bg, l.text, 0.86), ui.Color.over_srgb(picked_bg, l.text, 0.80)) } else { (l.quiet, l.faint) }
     let bg = if is_picked { picked_bg } else if a.hover == .Some(id) { l.hover } else { ui.Color.clear() }
     let st = v.style(ui.Style { radius: CORNER, bg: .Some(bg), pad: ui.Insets { left: 6.0, top: 0.0, right: 7.0, bottom: 0.0, specified: true } })
-    v.row_at("row", id.to_u64(), ui.Box { h: .Fixed(if a.tab is .Contents { ROW } else { TALL_ROW }), gap: 6.0, align: .Center, style: st }) { v =>
+    v.row_at("row", id.to_u64(), ui.Box { h: .Fixed(if a.tab is .Contents { ROW } else { TALL_ROW }), gap: 7.0, align: .Center, style: st }) { v =>
         // The colour the item has on the map.
-        symbol(mut v, "icon", if n.is_dir() { "folder.fill" } else { kind_symbol(n) }, 18.0, 12.5, if n.is_dir() { faint } else { ui.Color.over_srgb(l.kind(n.kind()), l.text, if l.is_dark { 0.45 } else { 0.0 }) })
+        symbol(mut v, "icon", if n.is_dir() { "folder.fill" } else { kind_symbol(n) }, 20.0, 14.0, if n.is_dir() { faint } else { ui.Color.over_srgb(l.kind(n.kind()), l.text, if l.is_dark { 0.45 } else { 0.0 }) })
         let size = leafblower.format.size(n.size)
-        let size_ink = l.ink(11.5, ui.FACE_REGULAR, quiet)
+        let size_ink = l.figures(quiet)
         // The strip, the padding on both sides, the icon and two gaps.
-        let wide = a.list_width() - 6.0 - 6.0 - 13.0 - 18.0 - 12.0 - v.measure_text(size, size_ink.font) - 1.0
+        let wide = a.list_width() - GRIP - 6.0 - 13.0 - 20.0 - 14.0 - v.measure_text(size, size_ink.font) - 1.0
         v.col("text", ui.Box { w: .Fill }) { v =>
             // One line high, whatever is in it.
-            let (big, small) = (l.ink(12.5, ui.FACE_REGULAR, l.text), l.ink(10.5, ui.FACE_REGULAR, faint))
-            v.text_box("name", fitted(mut v, a.tree.name(id), wide, big.font), .Fill, .Fixed(16.0), v.style(big))
-            if !(a.tab is .Contents) { v.text_box("where", fitted(mut v, place_of(a, id), wide, small.font), .Fill, .Fixed(14.0), v.style(small)) }
+            let (big, small) = (l.ink(BODY, ui.FACE_REGULAR, l.text), l.ink(SMALL, ui.FACE_REGULAR, faint))
+            v.text_box("name", fitted(mut v, a.tree.name(id), wide, big.font), .Fill, .Fixed(18.0), v.style(big))
+            if !(a.tab is .Contents) { v.text_box("where", fitted(mut v, place_of(a, id), wide, small.font), .Fill, .Fixed(17.0), v.style(small)) }
         }
         v.text("size", size, v.style(size_ink))
     }
@@ -626,7 +651,7 @@ fn row_input(id: u32, e: ui.InputEvent) -> ui.Reply<Msg> {
 
 // ---- The question
 
-const SHEET: f32 = 440.0
+const SHEET: f32 = 460.0
 const SHEET_PAD: f32 = 20.0
 const SHEET_CORNER: f32 = 10.0
 
@@ -651,7 +676,7 @@ fn dialog(a: App, d: Dialog, l: Look, mut v: ui.View<Msg>) {
 fn waiting(l: Look, mut v: ui.View<Msg>, text: str, can_stop: bool) {
     v.row("wait", ui.Box { gap: 10.0, h: .Fixed(TALL), align: .Center }) { v =>
         ui.kit.spinner(mut v, "spin", 16.0, l.accent)
-        v.text_box("text", text, .Fill, .Hug, v.style(l.ink(13.0, ui.FACE_MEDIUM, l.text)))
+        v.text_box("text", text, .Fill, .Hug, v.style(l.ink(DETAIL, ui.FACE_MEDIUM, l.text)))
         if can_stop { button(l, mut v, "cancel", "Cancel", .Plain, TALL, .Cancel) }
     }
 }
@@ -671,7 +696,7 @@ fn headline(d: Dialog, mut v: ui.View<Msg>, f: ui.Font) -> str {
 
 fn question(a: App, d: Dialog, l: Look, mut v: ui.View<Msg>) {
     let (n, bytes) = d.allowed()
-    let strong = l.ink(15.0, ui.FACE_SEMIBOLD, l.text)
+    let strong = l.ink(TITLE, ui.FACE_SEMIBOLD, l.text)
     v.text("title", headline(d, mut v, strong.font), v.style(strong))
     v.col("items", ui.Box { gap: 6.0 }) { v =>
         // What will be moved comes first, so what is cut off is mostly what stays.
@@ -685,13 +710,13 @@ fn question(a: App, d: Dialog, l: Look, mut v: ui.View<Msg>) {
             }
         }
         if d.verdicts.len() > shown {
-            v.text("more", "and ${leafblower.format.count(d.verdicts.len() - shown)} more${if going <= shown { " that cannot be moved" } else { "" }}", v.style(ui.Style { pad: ui.Insets { left: 26.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }, ..l.ink(12.0, ui.FACE_REGULAR, l.quiet) }))
+            v.text("more", "and ${leafblower.format.count(d.verdicts.len() - shown)} more${if going <= shown { " that cannot be moved" } else { "" }}", v.style(ui.Style { pad: ui.Insets { left: 26.0, top: 0.0, right: 0.0, bottom: 0.0, specified: true }, ..l.ink(DETAIL, ui.FACE_REGULAR, l.quiet) }))
         }
     }
     warnings(d, l, mut v)
     v.row("end", ui.Box { gap: 8.0, align: .Center }) { v =>
         let sum = if n == 0 { "" } else if n == 1 { "⌘Z puts it back." } else { "${leafblower.format.size(bytes)}. ⌘Z puts them back." }
-        v.text_box("sum", sum, .Fill, .Hug, v.style(l.ink(12.0, ui.FACE_REGULAR, l.quiet)))
+        v.text_box("sum", sum, .Fill, .Hug, v.style(l.ink(DETAIL, ui.FACE_REGULAR, l.quiet)))
         button(l, mut v, "cancel", if n > 0 { "Cancel" } else { "OK" }, .Plain, TALL, .Cancel)
         if n > 0 { button(l, mut v, "ok", "Move to Trash", .Danger, TALL, .Confirm) }
     }
@@ -702,11 +727,11 @@ fn verdict(a: App, d: leafblower.trash.Verdict, l: Look, mut v: ui.View<Msg>, i:
     v.row_at("item", i, ui.Box { gap: 8.0, align: .Center }) { v =>
         symbol(mut v, "icon", if is_ok { if (d.item.bits & leafblower.tree.DIR) != 0 { "folder.fill" } else { "doc.fill" } } else { "nosign" }, 18.0, 12.5, if is_ok { l.quiet } else { l.danger })
         v.col("text", ui.Box { w: .Fill }) { v =>
-            let ink = l.ink(12.5, ui.FACE_REGULAR, if is_ok { l.text } else { l.quiet })
-            v.text_box("path", fitted(mut v, leafblower.format.tilde(std.text.from_utf8_lossy(d.item.path), a.home), SHEET - 2.0 * SHEET_PAD - 100.0, ink.font), .Fill, .Fixed(16.0), v.style(ink))
-            if d.refused is .Some(r) { v.text_box("why", r.reason(), .Fill, .Hug, v.style(l.ink(11.5, ui.FACE_REGULAR, l.quiet))) }
+            let ink = l.ink(DETAIL, ui.FACE_REGULAR, if is_ok { l.text } else { l.quiet })
+            v.text_box("path", fitted(mut v, leafblower.format.tilde(std.text.from_utf8_lossy(d.item.path), a.home), SHEET - 2.0 * SHEET_PAD - 100.0, ink.font), .Fill, .Fixed(17.0), v.style(ink))
+            if d.refused is .Some(r) { v.text_box("why", r.reason(), .Fill, .Hug, v.style(l.ink(DETAIL, ui.FACE_REGULAR, l.quiet))) }
         }
-        if is_ok { v.text("size", leafblower.format.size(d.size), v.style(l.ink(12.0, ui.FACE_REGULAR, l.quiet))) }
+        if is_ok { v.text("size", leafblower.format.size(d.size), v.style(l.ink(DETAIL, ui.FACE_REGULAR, l.quiet))) }
     }
 }
 
@@ -739,6 +764,6 @@ fn warnings(d: Dialog, l: Look, mut v: ui.View<Msg>) {
 fn warning(l: Look, mut v: ui.View<Msg>, key: str, text: str) {
     v.row(key, ui.Box { gap: 8.0, align: .Start }) { v =>
         symbol(mut v, "icon", "exclamationmark.triangle.fill", 18.0, 11.5, l.warn)
-        v.text_box("text", text, .Fill, .Hug, v.style(l.ink(12.0, ui.FACE_REGULAR, l.text)))
+        v.text_box("text", text, .Fill, .Hug, v.style(l.ink(DETAIL, ui.FACE_REGULAR, l.text)))
     }
 }

@@ -421,7 +421,7 @@ void lb_tip(double x, double y, double w, double h, const char *text) {
 }
 
 // Same order as `Setting` in src/mac.blood.
-static NSString *const SETTINGS[] = { @"ShowsPlaces", @"ShowsList", @"ListWidth" };
+static NSString *const SETTINGS[] = { @"ShowsPlaces", @"ShowsList", @"DraggedSidebar", @"DraggedList" };
 
 int32_t lb_setting(int32_t which, int32_t fallback) {
     @autoreleasepool {

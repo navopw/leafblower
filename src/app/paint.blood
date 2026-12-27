@@ -84,39 +84,39 @@ fn paint_tiles(a: App, l: Look, tiles: Vec<leafblower.layout.Tile>, dim: Vec<boo
     for i in 0..tiles.len() {
         let tile = tiles[i]
         let r = layer.shift.apply(tile.rect)
-        if r.w < 44.0 || r.h < 17.0 { continue }
+        if r.w < 48.0 || r.h < 18.0 { continue }
         // What a filter leaves out keeps its name, quietly, and nothing else.
         let is_dim = i < dim.len() && dim[i]
         match tile.shape {
             .Group => {
                 let room = r.w - 12.0
-                let size_w: f32 = if room > 130.0 && !is_dim { 62.0 } else { 0.0 }
-                let _ = v.paint_text(a.tree.name(tile.id), ui.PaintText { at: ui.Rect.new(r.x + 6.0, r.y + 1.5, room - size_w, 16.0), color: if is_dim { l.quiet } else { l.text }, font: font(11.0, if is_dim { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD }) })
+                let size_w: f32 = if room > 140.0 && !is_dim { 68.0 } else { 0.0 }
+                let _ = v.paint_text(a.tree.name(tile.id), ui.PaintText { at: ui.Rect.new(r.x + 6.0, r.y + 2.0, room - size_w, 17.0), color: if is_dim { l.quiet } else { l.text }, font: font(SMALL, if is_dim { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD }) })
                 if size_w > 0.0 {
                     let _ = v.paint_text(leafblower.format.size(a.tree.node(tile.id).size), ui.PaintText {
-                        at: ui.Rect.new(r.x + 6.0 + room - size_w, r.y + 2.0, size_w, 15.0), color: l.quiet, font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Right)
+                        at: ui.Rect.new(r.x + 6.0 + room - size_w, r.y + 2.0, size_w, 17.0), color: l.quiet, font: ui.Font.aligned(SMALL, if l.is_dark { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Right)
                     })
                 }
             }
             .Leaf => {
                 // What takes the most space also reads first.
                 let is_big = r.w >= 170.0 && r.h >= 110.0
-                let (size, high, pad): (f32, f32, f32) = if is_big { (13.0, 18.0, 9.0) } else { (11.0, 15.0, 6.0) }
+                let (size, high, pad): (f32, f32, f32) = if is_big { (BODY, 19.0, 9.0) } else { (SMALL, 16.0, 6.0) }
                 let _ = v.paint_text(a.tree.name(tile.id), ui.PaintText { at: ui.Rect.new(r.x + pad, r.y + pad - 2.0, r.w - 2.0 * pad, high), color: if is_dim { l.quiet } else { white(1.0) }, font: font(size, if is_dim { ui.FACE_REGULAR } else { ui.FACE_MEDIUM }) })
                 // Half a number is worse than none.
-                if r.h >= 36.0 && r.w >= 62.0 && !is_dim {
+                if r.h >= 38.0 && r.w >= 68.0 && !is_dim {
                     let _ = v.paint_text(leafblower.format.size(a.tree.node(tile.id).size), ui.PaintText {
-                        at: ui.Rect.new(r.x + pad, r.y + pad - 2.0 + high, r.w - 2.0 * pad, high), color: white(0.93), font: font(size - 0.5, ui.FACE_REGULAR)
+                        at: ui.Rect.new(r.x + pad, r.y + pad - 2.0 + high, r.w - 2.0 * pad, high), color: white(0.93), font: font(size, ui.FACE_REGULAR)
                     })
                 }
             }
             .Rest(n) => {
-                let is_wide = r.w > 90.0
-                if !is_wide && r.h < 34.0 { continue }
+                let is_wide = r.w > 100.0
+                if !is_wide && r.h < 38.0 { continue }
                 let count = leafblower.format.count(n.to_u64())
-                let ink = font(10.5, ui.FACE_REGULAR)
-                let _ = v.paint_text(if is_wide { "$count smaller" } else { count }, ui.PaintText { at: ui.Rect.new(r.x + 6.0, r.y + 4.0, r.w - 12.0, 14.0), color: l.quiet, font: ink })
-                if !is_wide { let _ = v.paint_text("smaller", ui.PaintText { at: ui.Rect.new(r.x + 6.0, r.y + 17.0, r.w - 12.0, 14.0), color: l.quiet, font: ink }) }
+                let ink = font(SMALL, ui.FACE_REGULAR)
+                let _ = v.paint_text(if is_wide { "$count smaller" } else { count }, ui.PaintText { at: ui.Rect.new(r.x + 6.0, r.y + 4.0, r.w - 12.0, 16.0), color: l.quiet, font: ink })
+                if !is_wide { let _ = v.paint_text("smaller", ui.PaintText { at: ui.Rect.new(r.x + 6.0, r.y + 19.0, r.w - 12.0, 16.0), color: l.quiet, font: ink }) }
             }
         }
     }

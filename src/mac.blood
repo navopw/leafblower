@@ -77,9 +77,9 @@ pub fn tip(x: f32, y: f32, w: f32, h: f32, text: str) needs { Native } {
 
 /// What the app remembers between launches. Same order as in `mac/leafblower_mac.m`.
 @derive(Copy, Eq, Show)
-pub enum Setting { ShowsPlaces, ShowsList, ListWidth }
+pub enum Setting { ShowsPlaces, ShowsList, SidebarWidth, ListWidth }
 
-priv fn Setting.index(s: Setting) -> i32 { match s { .ShowsPlaces => 0, .ShowsList => 1, .ListWidth => 2 } }
+priv fn Setting.index(s: Setting) -> i32 { match s { .ShowsPlaces => 0, .ShowsList => 1, .SidebarWidth => 2, .ListWidth => 3 } }
 
 pub fn setting(s: Setting, fallback: i32) -> i32 needs { Native } { Native.setting(s.index(), fallback) }
 pub fn set_setting(s: Setting, value: i32) needs { Native } { Native.set_setting(s.index(), value) }

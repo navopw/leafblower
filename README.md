@@ -63,7 +63,7 @@ certificate from your keychain to keep them.
 | Find by name | <kbd>⌘</kbd> <kbd>F</kbd> |
 | Show only one kind of file | Click the kind on the left |
 | Select more than one | <kbd>⌘</kbd>-click, <kbd>⇧</kbd>-click in the list, or <kbd>⌘</kbd> <kbd>A</kbd> for the whole list |
-| Give the map more room | <kbd>⌃</kbd> <kbd>⌘</kbd> <kbd>S</kbd> hides the sidebar, <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>I</kbd> the list |
+| Give the map more room | <kbd>⌃</kbd> <kbd>⌘</kbd> <kbd>S</kbd> hides the sidebar, <kbd>⌥</kbd> <kbd>⌘</kbd> <kbd>I</kbd> the list. Drag their edges to make them wider or narrower |
 | Quick Look | <kbd>Space</kbd> |
 | Move to Trash | <kbd>⌘</kbd> <kbd>⌫</kbd> |
 | Put it back | <kbd>⌘</kbd> <kbd>Z</kbd> |

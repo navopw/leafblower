@@ -41,7 +41,7 @@ pub fn Look.of(a: App) -> Look {
             theme: .Dark, is_dark: true, is_glass
             side: rgb(0x1c1f22, if is_glass { 0.84 } else { 1.0 }), bg: rgb(0x141618), control: rgb(0x26292d), float: rgb(0x212428, if is_glass { 0.88 } else { 1.0 })
             line: white(0.045), rim: white(0.30)
-            text: rgb(0xf1f3f5), quiet: rgb(0xb8bfc6), faint: rgb(0x8d959d)
+            text: rgb(0xf1f3f5), quiet: rgb(0xc8ced4), faint: rgb(0xa3abb3)
             accent: rgb(0x46b47d), danger: rgb(0xff7a70), warn: rgb(0xe9b45a), hover: white(0.022), press: white(0.05)
         }
     } else {
@@ -49,7 +49,7 @@ pub fn Look.of(a: App) -> Look {
             theme: .Light, is_dark: false, is_glass
             side: rgb(0xeceef0, if is_glass { 0.80 } else { 1.0 }), bg: rgb(0xffffff), control: rgb(0xf4f5f6), float: rgb(0xfafbfc, if is_glass { 0.90 } else { 1.0 })
             line: black(0.13), rim: white(0.95)
-            text: rgb(0x1b1e21), quiet: rgb(0x4b535c), faint: rgb(0x646c75)
+            text: rgb(0x1b1e21), quiet: rgb(0x3c434b), faint: rgb(0x555d66)
             accent: rgb(0x1f7a4d), danger: rgb(0xc2382e), warn: rgb(0x9a6700), hover: black(0.07), press: black(0.14)
         }
     }
@@ -58,7 +58,7 @@ pub fn Look.of(a: App) -> Look {
 /// The same for text on the sidebar, which has less contrast to spare.
 fn Look.on_side(l: Look) -> Look {
     if !l.is_glass { return l }
-    if l.is_dark { Look { quiet: rgb(0xced4da), faint: rgb(0xbac1c8), ..l } } else { Look { quiet: rgb(0x3d454d), faint: rgb(0x4e565f), ..l } }
+    if l.is_dark { Look { quiet: rgb(0xd6dbe0), faint: rgb(0xc0c7cd), ..l } } else { Look { quiet: rgb(0x343b43), faint: rgb(0x474f58), ..l } }
 }
 
 /// White text is readable on every one of these, and any two can be told apart, also by people who
@@ -78,7 +78,27 @@ pub fn Look.kind(l: Look, k: leafblower.kind.Kind) -> ui.Color {
 /// A font size in points with a face.
 pub fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
 
-pub fn Look.ink(l: Look, size: f32, face: u8, c: ui.Color) -> ui.Style { ui.Style { font: font(size, face), color: .Some(c) } }
+/// Text comes in these sizes and no others. Nothing is smaller: on a big display without Retina a
+/// point is a single pixel.
+/// Headings of sections, and the second line of something.
+pub const SMALL: f32 = 12.0
+/// Numbers, notes, buttons and the bar.
+pub const DETAIL: f32 = 13.0
+/// Names: what the columns are there to show.
+pub const BODY: f32 = 14.0
+/// The question.
+pub const TITLE: f32 = 16.0
+
+/// Light text on dark looks thinner than it is, so it gets one step more weight.
+pub fn Look.ink(l: Look, size: f32, face: u8, c: ui.Color) -> ui.Style {
+    ui.Style { font: font(size, if l.is_dark && face == ui.FACE_REGULAR { ui.FACE_MEDIUM } else { face }), color: .Some(c) }
+}
+
+/// Numbers in a column, with digits of one width.
+fn Look.figures(l: Look, c: ui.Color) -> ui.Style {
+    let s = l.ink(DETAIL, ui.FACE_REGULAR, c)
+    ui.Style { font: ui.Font { tabular_digits: true, ..s.font }, ..s }
+}
 
 /// A flat step from the background towards the text, for fills that text lies on.
 fn Look.fill(l: Look, part: f32) -> ui.Color { ui.Color.over_srgb(l.bg, l.text, part) }

@@ -49,7 +49,8 @@ pub enum Msg {
     OpenRow
     /// Selects every row of the list.
     All
-    /// The edge of the list was dragged to this place in the window.
+    /// The edge of a column was dragged to this place in the window.
+    SideEdge(f32)
     ListEdge(f32)
 }
 
@@ -91,12 +92,14 @@ pub struct Zoom {
     pub t: f32 = 0.0
 }
 
-/// The columns at the sides, with the hairline that ends them. The map gets everything else.
-pub const SIDEBAR: f32 = 200.0
-pub const LIST: f32 = 240.0
-const LIST_LEAST: f32 = 200.0
-const LIST_MOST: f32 = 460.0
-/// However wide the list is dragged, the map keeps at least this.
+/// The columns at the sides, with the hairline that ends them, until somebody drags them to another
+/// width. The map gets everything else.
+pub const SIDEBAR: f32 = 240.0
+pub const LIST: f32 = 280.0
+/// Narrower than this, names and numbers no longer fit next to each other.
+const COLUMN_LEAST: f32 = 200.0
+const COLUMN_MOST: f32 = 560.0
+/// However wide the columns are, the map keeps at least this.
 const MAP_LEAST: f32 = 320.0
 pub const TOOLBAR: f32 = 52.0
 /// The bar below the map: what is under the pointer, what is selected, what just happened.
@@ -161,6 +164,7 @@ pub struct App {
     pub shows_list: bool = true
     /// The list only came out for a search, and goes away with it.
     pub is_list_lent: bool = false
+    pub side_w: f32 = SIDEBAR
     pub list_w: f32 = LIST
     /// The tab to go back to after a search.
     pub tab_before: Tab = .Contents
@@ -175,14 +179,14 @@ pub struct App {
     pub wants: Vec<Want> = []
 }
 
-/// Where the map and the list begin.
-pub fn App.left(a: App) -> f32 { if a.shows_places { SIDEBAR } else { 0.0 } }
+/// Where the map begins, which is how wide the sidebar is right now.
+pub fn App.left(a: App) -> f32 { if a.shows_places { column(a.side_w, a.w - MAP_LEAST - (if a.shows_list { COLUMN_LEAST } else { 0.0 })) } else { 0.0 } }
 
-/// How wide the list is right now: as wide as it was dragged, as long as the map has its room.
-pub fn App.list_width(a: App) -> f32 {
-    if !a.shows_list { return 0.0 }
-    std.num.clamp(std.num.min(a.list_w, a.w - a.left() - MAP_LEAST), LIST_LEAST, LIST_MOST)
-}
+/// How wide the list is right now.
+pub fn App.list_width(a: App) -> f32 { if a.shows_list { column(a.list_w, a.w - MAP_LEAST - a.left()) } else { 0.0 } }
+
+/// As wide as it was dragged, as long as there is that much room.
+fn column(wanted: f32, room: f32) -> f32 { std.num.clamp(std.num.min(wanted, room), COLUMN_LEAST, COLUMN_MOST) }
 
 pub fn App.map(a: App) -> leafblower.layout.Rect {
     leafblower.layout.Rect {
@@ -463,6 +467,19 @@ priv fn App.act(mut a: App, move msg: Msg) {
         .Place(i) => if i < a.places.len() { a.visit(a.places[i].path.clone()) }
         .Do(c) => a.command(c)
         .Undo => if a.has_undo() { a.wants.push(.PutBack) }
+        // What is dragged is what is there now, not a width that never fitted.
+        .SideEdge(x) => {
+            a.list_w = if a.shows_list { a.list_width() } else { a.list_w }
+            a.side_w = column(x, a.w - MAP_LEAST - a.list_width())
+            a.zoom = .None
+            a.relayout()
+        }
+        .ListEdge(x) => {
+            a.side_w = if a.shows_places { a.left() } else { a.side_w }
+            a.list_w = column(a.w - x, a.w - MAP_LEAST - a.left())
+            a.zoom = .None
+            a.relayout()
+        }
         m => if a.phase == .Ready { a.browse(move m) }
     }
 }
@@ -530,11 +547,6 @@ priv fn App.browse(mut a: App, move msg: Msg) {
         .All => if !a.rows.is_empty() {
             a.selection = a.rows.clone()
             a.anchor = a.rows[0]
-        }
-        .ListEdge(x) => {
-            a.list_w = std.num.clamp(a.w - x, LIST_LEAST, LIST_MOST)
-            a.zoom = .None
-            a.relayout()
         }
         _ => {}
     }
