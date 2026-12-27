@@ -1,0 +1,31 @@
+namespace leafblower.format
+
+test "sizes read like the Finder's" {
+    assert size(0) == "0 bytes" && size(1) == "1 byte" && size(999) == "999 bytes"
+    assert size(1000) == "1 KB" && size(4096) == "4 KB"
+    assert size(1_500_000) == "1.5 MB" && size(123_456_789) == "123 MB"
+    assert size(4_210_000_000) == "4.21 GB" && size(12_340_000_000) == "12.3 GB"
+    assert size(4_005_000_000) == "4.01 GB" && size(999_990_000) == "1.00 GB"
+    assert size(999_499) == "999 KB" && size(999_500) == "1.0 MB" && size(999_600_000) == "1.00 GB"
+    assert size(994_662_584_320) == "995 GB" && size(1_250_000_000_000) == "1.25 TB"
+    assert size(std.u64.MAX) == "18447 PB"
+}
+
+test "counts get separators" {
+    assert count(7) == "7" && count(1000) == "1,000" && count(1086311) == "1,086,311"
+    assert items(1) == "1 item" && items(12000) == "12,000 items"
+}
+
+test "ages are rough" {
+    let day: i64 = 86_400_000_000_000
+    let now = day * 20000
+    assert ago(now - 5, now) == "today" && ago(now - day, now) == "yesterday"
+    assert ago(now - day * 90, now) == "3 months ago" && ago(now - day * 800, now) == "2 years ago"
+    assert ago(0, now) == ""
+}
+
+test "home becomes a tilde" {
+    assert tilde("/Users/me", "/Users/me") == "~"
+    assert tilde("/Users/me/a", "/Users/me") == "~/a"
+    assert tilde("/Users/meg", "/Users/me") == "/Users/meg"
+}

@@ -1,47 +1,133 @@
+<div align="center">
+
+<img src="docs/icon.png" width="128" alt="">
+
 # Leafblower
 
-> A leaf blower for your filesystem. Find the big stuff, blow it away.
+**A leaf blower for your disk. Find the big stuff, blow it away.**
 
-A fast, native disk space visualizer and cleaner for macOS. Scan any directory, explore it as an interactive treemap, and move what you don’t need to Trash.
+[![CI](https://github.com/navopw/leafblower/actions/workflows/ci.yml/badge.svg)](https://github.com/navopw/leafblower/actions/workflows/ci.yml)
+![macOS 15 or later](https://img.shields.io/badge/macOS-15%2B-111?logo=apple)
+![Apple silicon](https://img.shields.io/badge/Apple-silicon-111?logo=apple)
+[![Written in Blood](https://img.shields.io/badge/written_in-Blood-b3122b)](https://github.com/anomalyco/blood)
+[![MIT](https://img.shields.io/badge/license-MIT-22845c)](LICENSE)
 
-<img width="1810" height="1162" alt="Leafblower screenshot" src="https://github.com/user-attachments/assets/aa34ab28-d2b4-49f6-836c-90e37d6f4236" />
+<img src="docs/demo.webp" width="920" alt="Scanning a home folder, zooming into Movies, finding rebuildable folders, moving one to the Trash and putting it back">
 
-## Features
+</div>
 
-- **Scan** any path (`~`, `/`, a project folder) into a full size map
-- **Explore** a zoomable squarified treemap (larger tiles = more disk)
-- **Select** files and folders; sidebar shows relative paths and allocated size
-- **Trash** with confirmation and per-item success/failure reporting
-- **Live progress** in the status bar while scanning
+Every file is a tile, and bigger tiles take more space. One look tells you where your disk went, two
+clicks get you there, and what you don't need goes to the Trash. Changed your mind? `⌘Z`.
 
-## Quickstart
+- **Fast.** 2.7 million items in under 6 seconds, and you watch the map fill up while it runs.
+- **Knows what is junk.** *Rebuildable* lists caches, `node_modules`, `target` and other things your
+  tools can make again.
+- **Careful.** It has no code that deletes. Every item is checked again right before it moves.
+- **At home on the Mac.** Liquid Glass, light and dark mode, Quick Look, pinch to zoom, full keyboard control.
+
+<div align="center">
+<img src="docs/look.webp" width="920" alt="The same window in dark and in light mode">
+</div>
+
+## Get it
+
+You need macOS 15 or later on Apple silicon, Xcode 26 or later, and [Blood](https://github.com/anomalyco/blood) 0.0.25:
 
 ```bash
-./build.sh              # release build → Leafblower.app
-./build-and-start.sh    # build and open
+curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
+sh install.sh --version 0.0.25
+
+git clone https://github.com/navopw/leafblower && cd leafblower
+./build.sh && open build/Leafblower.app
 ```
 
-Open the app, enter a path (or Browse), click **Scan**.
+To see everything, allow Leafblower under *System Settings → Privacy & Security → Full Disk Access*. The
+app is signed ad hoc, so macOS forgets that after each build. Set `CODESIGN_IDENTITY` to a certificate
+from your keychain to keep it.
 
-Requirements: macOS 14+, Swift 6 toolchain. No third-party dependencies.
+## Find your way
 
-## Docs
+| | |
+|---|---|
+| Look into a folder | Double-click, pinch, `Enter` or `⌘↓` |
+| Back, forward, up | `⌘[` `⌘]` `⌘↑` |
+| Select more than one | `⌘`-click, or `⇧`-click for a range in the list |
+| Quick Look | `Space` |
+| Move to Trash, put back | `⌘⌫` then `⌘Z` |
+| Show one kind of file | Click it on the left |
+| Find by name | `⌘F` |
+| Scan again | `⌘R` |
 
-| Page | What it covers |
-|------|----------------|
-| [Usage](docs/usage.md) | Scanning, navigation, selection, shortcuts |
-| [Architecture](docs/architecture.md) | App layout, scan pipeline, treemap |
-| [Safety](docs/safety.md) | What can and cannot be moved to Trash |
-| [Development](docs/development.md) | Build, test, project layout |
+Or drop a folder on the window.
 
-## Contributing
+## It won't eat your files
 
-Pull requests welcome. Open an issue first for major changes.
+Leafblower moves things to the Trash and nothing else. It only touches what is inside your home folder,
+and never:
 
-## Disclaimer
+- the home folder itself, `~/Library`, `~/Documents` and other folders macOS or your apps rely on (what
+  is inside them is fine)
+- anything in `~/.ssh`, `~/.gnupg`, `~/Library/Keychains` or the Trash
+- the folder you scanned, or another volume
 
-Leafblower is **experimental software** provided **as-is, with no warranty**. Items go to Trash, but can become unrecoverable after Trash is emptied or due to filesystem behavior outside Leafblower’s control. You are solely responsible for any data loss. Verify selections and keep backups.
+Before you confirm, it warns about Git repositories, synced folders, changes since the scan, and
+contents it could not read. Right before the move it checks that the item, and every folder around it, is
+still the one it scanned. `⌘Z` never replaces a file that took the old place in the meantime.
+
+Files in the Trash are gone once you empty it, so look before you do. There is no warranty.
+
+## Fast
+
+| | 1.1 million items | 2.7 million items |
+|---|---|---|
+| **Leafblower 2** | **1.5 s** | **5.6 s** |
+| Leafblower 1 (Swift) | 5.9 s | 15.1 s |
+
+<sub>Same folders on an M5 Pro, with the file system cache warm.</sub>
+
+- `getattrlistbulk` returns names, sizes and dates of a whole batch of files in one system call.
+- Folders are opened by inode, so the kernel has no long paths to look up.
+- Eight workers fill arrays of their own and only meet at a few counters.
+- The result is one flat array, parents before children, so adding up sizes is a single loop.
+- The map is drawn on the GPU. When nothing moves, the app uses no CPU.
+
+## What the numbers mean
+
+Sizes are space on disk, not file length. Hard links and APFS clones count once, so nothing is in the
+total twice. Other volumes are not entered. Files that are only in iCloud count as zero and
+are never downloaded. Local snapshots are not files, so they are not in the total.
+
+## Hack on it
+
+```bash
+blood test                          # only works in temporary folders it makes itself
+build/leafblower --time ~           # time a scan, without a window
+
+# A pretend home folder, with a plain folder as its Trash. Nothing outside it can be moved.
+mkdir -p /tmp/try/home              # put some files in there
+build/leafblower --sandbox /tmp/try /tmp/try/home
+
+# Pictures of every state, without a window
+blood run leafblower.snapshot.main -- FOLDER OUT_DIR
+```
+
+```mermaid
+flowchart LR
+  disk["disk<br><small>folder listings</small>"] --> scan["scan<br><small>8 workers</small>"] --> tree["tree<br><small>one flat array</small>"] --> layout["layout<br><small>squarified treemap</small>"] --> app["app<br><small>window, map, list</small>"]
+  app -- "move, put back" --> trash["trash<br><small>rules and checks</small>"] --> mac["mac<br><small>AppKit</small>"]
+```
+
+| `src/` | |
+|---|---|
+| `disk` `scan` `tree` | Read folders, in parallel, into one array |
+| `kind` `layout` | What a file is, and where its tile goes |
+| `trash` | What may be moved, and moving it |
+| `app/` | `model` is the logic, `view` and `paint` draw, `run` is the event loop, `work` the background thread |
+| `mac`, `../mac/` | What needs AppKit: the Trash, menus, Quick Look, dropped folders |
+
+Leafblower up to [1.0.7](https://github.com/navopw/leafblower/tree/v1.0.7) was written in Swift. Version 2
+is a rewrite from scratch.
 
 ## License
 
-MIT — see [LICENSE](LICENSE)
+[MIT](LICENSE)

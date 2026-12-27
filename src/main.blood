@@ -1,0 +1,77 @@
+namespace leafblower
+
+const USAGE: str = """
+    Usage: leafblower [FOLDER]
+           leafblower --sandbox DIR [FOLDER]
+           leafblower --time FOLDER
+
+    Opens the app, and scans FOLDER right away if there is one.
+
+      --sandbox DIR  Try the app without risk: DIR/home stands in for your home folder and
+                     DIR/trash for the Trash. Nothing outside DIR/home can be moved.
+      --time         Scan FOLDER without a window and print how long it took.
+    """
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let sandbox: Option<str> = .None
+    let folder: Option<str> = .None
+    let is_timing = false
+    let args = std.os.args()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        i += 1
+        if a == "--sandbox" && i < args.len() {
+            sandbox = .Some(args[i].clone())
+            i += 1
+        } else if a == "--time" {
+            is_timing = true
+        } else if a.starts_with("-psn") {
+            // Older versions of macOS add this when an app is opened from the Finder.
+        } else if a.starts_with("-") || !(folder is .None) {
+            std.sys.Stdio.eprintln(USAGE)
+            return 64
+        } else {
+            folder = .Some(a)
+        }
+    }
+    let root: Option<str> = .None
+    if folder is .Some(f) {
+        match try std.sys.Fs.resolve(f) {
+            .Ok(path) => root = .Some(path)
+            .Err(_) => { std.sys.Stdio.eprintln("leafblower: there is no folder “$f”"); return 66 }
+        }
+    }
+    let user_home = std.sys.Env.var("HOME") ?? "/var/empty"
+    provide { leafblower.disk.Sys, leafblower.trash.Files, leafblower.mac.Native, leafblower.mac.Shared, leafblower.app.Callback, ui.WindowHost, std.tasks.PoolTasks } {
+        leafblower.disk.stay_offline()
+        if is_timing { return time(root ?? "/", user_home) }
+        if sandbox is .Some(dir) {
+            let .Ok(base) = try std.sys.Fs.resolve(dir) else {
+                std.sys.Stdio.eprintln("leafblower: there is no folder “$dir”")
+                return 66
+            }
+            let trash = "$base/trash"
+            if (try std.sys.Fs.make_dir_all(trash)).is_err() { return 73 }
+            provide { leafblower.trash.Bin.Folder(trash) } {
+                return leafblower.app.open(leafblower.app.Start { home: "$base/home", root, is_sandbox: true })
+            }
+        }
+        let home = (try std.sys.Fs.resolve(user_home)).ok() ?? user_home
+        provide { leafblower.mac.SystemTrash } {
+            leafblower.app.open(leafblower.app.Start { home, root })
+        }
+    }
+}
+
+priv fn time(root: str, home: str) -> u8 needs { std.sys.Stdio, leafblower.disk.Sys, std.tasks.Tasks } {
+    let totals = Mutex.new(leafblower.scan.Totals {})
+    defer { let _ = Mutex.into_inner(move totals) }
+    let start = std.perf.now_ns()
+    let r = leafblower.scan.run(root, home, Atomic.new(false), totals)
+    let ms = (std.perf.now_ns() - start) / 1_000_000
+    match r {
+        .Ok(t) => { std.sys.Stdio.eprintln("${leafblower.format.items(t.len() - 1)}, ${leafblower.format.size(t.node(0).size)}, $ms ms"); 0 }
+        .Err(_) => { std.sys.Stdio.eprintln("leafblower: could not read $root"); 1 }
+    }
+}

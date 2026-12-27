@@ -1,0 +1,40 @@
+namespace leafblower.kind
+
+test "a file is judged by its last extension, in any case" {
+    let t = Table.new()
+    assert t.of("holiday.MOV") == .Media
+    assert t.of("backup.tar.gz") == .Archive
+    assert t.of("model.safetensors") == .Data
+    assert t.of("notes.pdf") == .Document
+    assert t.of("a.c") == .Code
+    assert t.of("Package.resolved") == .Other
+}
+
+test "hidden files and bare names have no kind" {
+    let t = Table.new()
+    assert t.of(".zip") == .Other
+    assert t.of("Makefile") == .Other
+    assert t.of("trailing.") == .Other
+    assert t.of("") == .Other
+    assert t.of("x.averyveryverylongextension") == .Other
+}
+
+test "every listed extension is found again" {
+    let t = Table.new()
+    for word in MEDIA.split(" ") { assert t.of("x.$word") == .Media }
+    for word in ARCHIVE.split(" ") { assert t.of("x.$word") == .Archive }
+    for word in DATA.split(" ") { assert t.of("x.$word") == .Data }
+}
+
+test "kinds survive the trip through their index" {
+    for k in ALL { assert from_index(k.index()) == k }
+    assert ALL.len() == COUNT
+}
+
+test "node_modules only counts next to a package.json" {
+    assert rebuildable("node_modules") == .Beside(HAS_PACKAGE_JSON)
+    assert marker("package.json") == HAS_PACKAGE_JSON
+    assert rebuildable("__pycache__") == .Always
+    assert rebuildable("src") == .No
+    assert marker("README.md") == 0
+}

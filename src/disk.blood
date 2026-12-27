@@ -1,0 +1,271 @@
+/// Reading folders the way the kernel likes it: `getattrlistbulk(2)` returns names, sizes, inodes
+/// and times for hundreds of entries per system call, instead of one `lstat` per file.
+namespace leafblower.disk
+
+const ATTR_BIT_MAP_COUNT: u16 = 5
+const CMN_NAME: u32 = 0x1
+const CMN_DEVID: u32 = 0x2
+const CMN_OBJTYPE: u32 = 0x8
+const CMN_MODTIME: u32 = 0x400
+const CMN_FLAGS: u32 = 0x40000
+const CMN_FILEID: u32 = 0x2000000
+const CMN_ERROR: u32 = 0x20000000
+const CMN_RETURNED_ATTRS: u32 = 0x80000000
+const DIR_ENTRYCOUNT: u32 = 0x2
+const DIR_MOUNTSTATUS: u32 = 0x4
+const FILE_LINKCOUNT: u32 = 0x1
+const FILE_ALLOCSIZE: u32 = 0x4
+const FILE_DATALENGTH: u32 = 0x200
+const EXT_CLONEID: u32 = 0x100
+
+const OPT_NOFOLLOW: u64 = 0x1
+/// Reads `forkattr` as the extended common attributes, which is where clone ids live.
+const OPT_ATTR_CMN_EXTENDED: u64 = 0x20
+
+/// Content lives in the cloud and takes no local space.
+const SF_DATALESS: u32 = 0x40000000
+
+const TAG_SIGNATURE: str = "Signature: 8a477f597d28d172789f06886806bc55"
+
+const O_NOFOLLOW: i32 = 0x100
+const O_DIRECTORY: i32 = 0x100000
+const O_CLOEXEC: i32 = 0x1000000
+const OPEN_DIR: i32 = O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC
+
+/// Bytes of listing asked for at once: about two thousand entries.
+pub const CHUNK: u64 = 262144
+
+@repr(C) @derive(Copy)
+struct AttrList {
+    bitmapcount: u16
+    reserved: u16
+    commonattr: u32
+    volattr: u32
+    dirattr: u32
+    fileattr: u32
+    forkattr: u32
+}
+
+pub shareable extern service Sys {
+    priv fn open(@ptr path: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open"
+    priv fn close(fd: i32) -> i32 = "close"
+    priv fn read(fd: i32, mut into: [u8]) -> i64 fails { std.os.Errno } = "read"
+    priv fn setiopolicy_np(kind: i32, scope: i32, policy: i32) -> i32 = "setiopolicy_np"
+    priv fn lstat(@ptr path: [u8], mut into: RawStat) -> i32 fails { std.os.Errno } = "lstat"
+    priv fn getattrlistbulk(fd: i32, want: AttrList, mut into: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
+}
+
+/// `struct stat` as macOS on Apple silicon lays it out.
+@repr(C)
+struct RawStat {
+    dev: u32 = 0
+    mode: u16 = 0
+    nlink: u16 = 0
+    ino: u64 = 0
+    uid: u32 = 0
+    gid: u32 = 0
+    rdev: u32 = 0
+    pad: u32 = 0
+    times: [i64; 8] = [0; 8]
+    size: i64 = 0
+    blocks: i64 = 0
+    blksize: u32 = 0
+    flags: u32 = 0
+    gen: u32 = 0
+    spare: u32 = 0
+    more: [u64; 2] = [0; 2]
+}
+
+@derive(Copy, Eq, Show)
+pub enum FileType { File, Dir, Symlink, Special }
+
+/// One folder entry. Its name is `name_len` bytes at `name_at` in the listing buffer.
+@derive(Copy)
+pub struct Entry {
+    pub name_at: u64
+    pub name_len: u64
+    pub file_type: FileType = .Special
+    pub dev: u32 = 0
+    pub ino: u64 = 0
+    pub mtime_ns: i64 = 0
+    /// Bytes on disk over all forks, so sparse and compressed files count as what they occupy.
+    pub allocated: u64 = 0
+    pub links: u32 = 1
+    /// The inode of the file whose bytes these are. Another file's inode means an APFS clone.
+    /// Asking for the number of clones too would make every scan 60% slower.
+    pub clone_id: u64 = 0
+    /// Entries in this folder. Volumes that are not from Apple do not say.
+    pub entries: u32 = std.u32.MAX
+    pub is_mount: bool = false
+    pub is_dataless: bool = false
+    pub failed: bool = false
+}
+
+/// One item as it is on disk right now.
+@derive(Copy)
+pub struct Stat {
+    pub file_type: FileType = .Special
+    pub dev: u32 = 0
+    pub ino: u64 = 0
+    pub mtime_ns: i64 = 0
+}
+
+/// Looks at `path` itself, never at what a link points to.
+pub fn stat(path: [u8]) -> Stat needs { Sys } fails { std.os.Errno } {
+    let z = std.bytes.Bytes.with_capacity(path.len() + 1)
+    z.push_bytes(path)
+    z.push_byte(0)
+    let raw = RawStat {}
+    let _ = Sys.lstat(z, mut raw)?
+    let kind = raw.mode & 0xF000
+    Stat {
+        file_type: if kind == 0x8000 { .File } else if kind == 0x4000 { .Dir } else if kind == 0xA000 { .Symlink } else { .Special }
+        dev: raw.dev, ino: raw.ino, mtime_ns: time_ns(raw.times[2], raw.times[3])
+    }
+}
+
+/// Opens a folder for listing, never through a symbolic link. `path` ends in a NUL byte.
+pub fn open_dir(path: [u8]) -> i32 needs { Sys } fails { std.os.Errno } {
+    loop {
+        let r: Result<i32, std.os.Errno> = try Sys.open(path, OPEN_DIR)
+        match r {
+            .Ok(fd) => return fd
+            .Err(e) => if e.code != std.os.EINTR { fail e }
+        }
+    }
+}
+
+pub fn close_dir(fd: i32) needs { Sys } { let _ = Sys.close(fd) }
+
+/// Fills `into` with the next records of the folder; 0 when there are none left.
+pub fn read_chunk(fd: i32, mut into: [u8]) -> u64 needs { Sys } fails { std.os.Errno } {
+    let want = AttrList {
+        bitmapcount: ATTR_BIT_MAP_COUNT
+        reserved: 0
+        commonattr: CMN_RETURNED_ATTRS | CMN_ERROR | CMN_NAME | CMN_DEVID | CMN_OBJTYPE | CMN_MODTIME | CMN_FLAGS | CMN_FILEID
+        volattr: 0
+        dirattr: DIR_ENTRYCOUNT | DIR_MOUNTSTATUS
+        fileattr: FILE_LINKCOUNT | FILE_ALLOCSIZE | FILE_DATALENGTH
+        forkattr: EXT_CLONEID
+    }
+    loop {
+        let r: Result<i32, std.os.Errno> = try Sys.getattrlistbulk(fd, want, mut into, OPT_NOFOLLOW | OPT_ATTR_CMN_EXTENDED)
+        match r {
+            .Ok(n) => return n.to_u64()
+            .Err(e) => if e.code != std.os.EINTR { fail e }
+        }
+    }
+}
+
+/// Reads the record at `at`: the entry, if it is usable, and where the next record starts.
+/// Attributes are packed in the order of their bits, and only those the volume knows are there.
+pub fn decode(raw: [u8], at: u64) -> (Option<Entry>, u64) {
+    if at + 24 > raw.len() { return (.None, raw.len()) }
+    let length = std.bytes.load_u32_le(raw, at).to_u64()
+    let next = at + length
+    if length < 24 || next > raw.len() { return (.None, raw.len()) }
+    let common = std.bytes.load_u32_le(raw, at + 4)
+    let dir = std.bytes.load_u32_le(raw, at + 12)
+    let file = std.bytes.load_u32_le(raw, at + 16)
+    let ext = std.bytes.load_u32_le(raw, at + 20)
+    let q = at + 24
+    let failed = false
+    if (common & CMN_ERROR) != 0 {
+        failed = std.bytes.load_u32_le(raw, q) != 0
+        q += 4
+    }
+    if (common & CMN_NAME) == 0 { return (.None, next) }
+    let name_at = q + std.bytes.load_u32_le(raw, q).to_u64()
+    let name_size = std.bytes.load_u32_le(raw, q + 4).to_u64()
+    // The recorded size includes the trailing NUL.
+    if name_size < 2 || name_at + name_size > next { return (.None, next) }
+    q += 8
+    let e = Entry { name_at, name_len: name_size - 1, failed }
+    if (common & CMN_DEVID) != 0 {
+        e.dev = std.bytes.load_u32_le(raw, q)
+        q += 4
+    }
+    if (common & CMN_OBJTYPE) != 0 {
+        e.file_type = file_type(std.bytes.load_u32_le(raw, q))
+        q += 4
+    }
+    if (common & CMN_MODTIME) != 0 {
+        e.mtime_ns = time_ns(std.bytes.load_u64_le(raw, q).to_i64(), std.bytes.load_u64_le(raw, q + 8).to_i64())
+        q += 16
+    }
+    if (common & CMN_FLAGS) != 0 {
+        e.is_dataless = (std.bytes.load_u32_le(raw, q) & SF_DATALESS) != 0
+        q += 4
+    }
+    if (common & CMN_FILEID) != 0 {
+        e.ino = std.bytes.load_u64_le(raw, q)
+        q += 8
+    }
+    if (dir & DIR_ENTRYCOUNT) != 0 {
+        e.entries = std.bytes.load_u32_le(raw, q)
+        q += 4
+    }
+    if (dir & DIR_MOUNTSTATUS) != 0 {
+        // A mounted volume, or a folder that would mount one when entered.
+        e.is_mount = std.bytes.load_u32_le(raw, q) != 0
+        q += 4
+    }
+    if (file & FILE_LINKCOUNT) != 0 {
+        e.links = std.bytes.load_u32_le(raw, q)
+        q += 4
+    }
+    if (file & FILE_ALLOCSIZE) != 0 {
+        e.allocated = std.bytes.load_u64_le(raw, q)
+        q += 8
+    }
+    if (file & FILE_DATALENGTH) != 0 {
+        // FAT only knows how long a file is. That is close.
+        if (file & FILE_ALLOCSIZE) == 0 { e.allocated = std.bytes.load_u64_le(raw, q) }
+        q += 8
+    }
+    if (ext & EXT_CLONEID) != 0 { e.clone_id = std.bytes.load_u64_le(raw, q) }
+    (.Some(e), next)
+}
+
+priv fn file_type(objtype: u32) -> FileType {
+    if objtype == 1 { .File } else if objtype == 2 { .Dir } else if objtype == 5 { .Symlink } else { .Special }
+}
+
+@overflow(wrap)
+fn time_ns(sec: i64, nsec: i64) -> i64 { sec * 1_000_000_000 + nsec }
+
+/// The startup disk is two volumes that share one name space: a sealed one with macOS, and one with
+/// everything else. Inodes from here up belong to the sealed one.
+pub const SEALED: u64 = 0x0800000000000000
+
+/// Folders of the sealed volume that lead to the other one, such as `/Users`. A listing shows the
+/// empty stub that marks the place, with the stub's inode; only a `stat` or `open` goes through.
+pub fn firmlinks() -> Vec<str> needs { Sys } {
+    let out: Vec<str> = []
+    let .Ok(fd) = try Sys.open(b"/usr/share/firmlinks\x00", O_CLOEXEC) else { return out }
+    let buf = std.bytes.Bytes.zeroed(16384)
+    let n = (try Sys.read(fd, mut buf.slice_mut(0, 16384))).ok() ?? 0
+    let _ = Sys.close(fd)
+    // Each line is the path, a tab, and where on the other volume it leads.
+    for line in std.text.from_utf8_lossy(buf.view_range(0, n.to_u64())).lines() {
+        let path = line.split("\t")[0].clone()
+        if path.starts_with("/") { out.push(path) }
+    }
+    out
+}
+
+/// Whether the `CACHEDIR.TAG` at `path` has the signature from <https://bford.info/cachedir/>.
+/// `path` ends in a NUL byte.
+pub fn is_cache_tag(path: [u8]) -> bool needs { Sys } {
+    let .Ok(fd) = try Sys.open(path, O_NOFOLLOW | O_CLOEXEC) else { return false }
+    let head = std.bytes.Bytes.zeroed(TAG_SIGNATURE.len())
+    let got = (try Sys.read(fd, mut head.slice_mut(0, TAG_SIGNATURE.len()))).ok() ?? 0
+    let _ = Sys.close(fd)
+    got.to_u64() == TAG_SIGNATURE.len() && head.view_of().eq(TAG_SIGNATURE)
+}
+
+/// Keeps this process from ever downloading files that are only in the cloud.
+pub fn stay_offline() needs { Sys } {
+    // IOPOL_TYPE_VFS_MATERIALIZE_DATALESS_FILES, IOPOL_SCOPE_PROCESS, ..._OFF
+    let _ = Sys.setiopolicy_np(3, 0, 1)
+}

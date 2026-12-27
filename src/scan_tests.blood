@@ -1,0 +1,153 @@
+namespace leafblower.scan
+
+pub fn test_scan(root: str, home: str) -> leafblower.tree.Tree needs { leafblower.disk.Sys, std.tasks.Tasks } {
+    let totals = Mutex.new(Totals {})
+    defer { let _ = Mutex.into_inner(move totals) }
+    match run(root, home, Atomic.new(false), totals) { .Ok(t) => t, .Err(_) => leafblower.tree.Tree {} }
+}
+
+/// The node at `rel`, by walking down the names.
+pub fn test_find(t: leafblower.tree.Tree, rel: str) -> u32 {
+    let at: u32 = 0
+    for part in rel.split("/") {
+        let n = t.node(at)
+        let found: Option<u32> = .None
+        for id in n.first..n.first + n.count { if t.name(id) == part { found = .Some(id) } }
+        let .Some(id) = found else { return std.u32.MAX }
+        at = id
+    }
+    at
+}
+
+test "sizes add up and every link between nodes holds, with many workers" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = leafblower.disk.test_root(tmp)?
+        let expected: u64 = 0
+        for a in 0..6u64 {
+            for b in 0..6u64 {
+                for c in 0..4u64 {
+                    leafblower.disk.test_file(root, "a$a/b$b/c$c/file.bin", 4096 * (c + 1))?
+                    expected += 4096 * (c + 1)
+                }
+            }
+        }
+        for _round in 0..20u64 {
+            let t = test_scan(root, "/nowhere")
+            assert t.len() == 1 + 6 + 36 + 144 + 144
+            assert t.node(0).size == expected
+            assert t.node(0).items.to_u64() == t.len() - 1
+            for i in 1..t.len() {
+                let n = t.node(i.to_u32())
+                let p = t.node(n.parent)
+                assert n.parent.to_u64() < i
+                assert i >= p.first.to_u64() && i < (p.first + p.count).to_u64()
+            }
+            let id = test_find(t, "a3/b2/c1/file.bin")
+            assert t.path(id).view_of().eq(std.bytes.of_str("$root/a3/b2/c1/file.bin"))
+            assert t.node(id).size == 8192
+        }
+    }
+}
+
+test "hard links and clones count once, on the original" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = leafblower.disk.test_root(tmp)?
+        leafblower.disk.test_file(root, "z/original.bin", 1_000_000)?
+        std.sys.Fs.make_dir_all("$root/a")?
+        let _ = std.sys.Process.run(std.sys.Command { program: "/bin/ln", args: ["$root/z/original.bin", "$root/a/hard.bin"], ..std.sys.command("/bin/ln") })?
+        leafblower.disk.test_file(root, "z/source.bin", 1_000_000)?
+        let _ = std.sys.Process.run(std.sys.Command { program: "/bin/cp", args: ["-c", "$root/z/source.bin", "$root/a/clone.bin"], ..std.sys.command("/bin/cp") })?
+        let t = test_scan(root, "/nowhere")
+        let one = t.node(test_find(t, "z/source.bin")).size
+        assert one >= 1_000_000
+        assert t.node(0).size == one * 2
+        assert t.node(test_find(t, "a/clone.bin")).size == 0
+        assert t.node(test_find(t, "a/clone.bin")).has(leafblower.tree.SHARED)
+        assert t.node(test_find(t, "z/source.bin")).has(leafblower.tree.SHARED)
+        assert t.node(test_find(t, "a/hard.bin")).size + t.node(test_find(t, "z/original.bin")).size == one
+    }
+}
+
+test "links are listed but not followed, and odd names survive" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = leafblower.disk.test_root(tmp)?
+        leafblower.disk.test_file(root, "in/ünïcode 🍃 name.txt", 5000)?
+        leafblower.disk.test_file(root, "in/new\nline.txt", 1)?
+        std.sys.Fs.symlink(root, "$root/in/loop")?
+        let t = test_scan(root, "/nowhere")
+        assert t.len() == 5
+        assert t.node(test_find(t, "in/loop")).has(leafblower.tree.SYMLINK)
+        assert t.node(test_find(t, "in/loop")).count == 0
+        assert t.node(test_find(t, "in/ünïcode 🍃 name.txt")).size >= 5000
+        assert test_find(t, "in/new\nline.txt") != std.u32.MAX
+    }
+}
+
+test "what can be rebuilt is found by its neighbours" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = leafblower.disk.test_root(tmp)?
+        leafblower.disk.test_file(root, "web/package.json", 10)?
+        leafblower.disk.test_file(root, "web/node_modules/x/node_modules/y.js", 9000)?
+        leafblower.disk.test_file(root, "mine/node_modules/y.js", 9000)?
+        leafblower.disk.test_file(root, "rust/Cargo.toml", 10)?
+        leafblower.disk.test_file(root, "rust/target/debug/big.o", 90000)?
+        leafblower.disk.test_file(root, "Library/Caches/com.example/blob", 9000)?
+        leafblower.disk.test_file(root, "env/pyvenv.cfg", 10)?
+        leafblower.disk.test_file(root, "tagged/CACHEDIR.TAG", 10)?
+        std.sys.Fs.make_dir_all("$root/signed")?
+        std.sys.write_text("$root/signed/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n# more")?
+        let t = test_scan(root, root)
+        let names: Vec<str> = []
+        for id in t.insight(0).rebuildable { names.push(std.text.from_utf8_lossy(t.path(id))) }
+        assert names.contains("$root/web/node_modules")
+        assert !names.contains("$root/web/node_modules/x/node_modules")
+        assert !names.contains("$root/mine/node_modules")
+        assert names.contains("$root/rust/target")
+        assert names.contains("$root/Library/Caches/com.example")
+        assert names.contains("$root/env")
+        assert names.contains("$root/signed")
+        assert !names.contains("$root/tagged")
+    }
+}
+
+test "a cancelled scan says so, and a missing root is an error" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let totals = Mutex.new(Totals {})
+        defer { let _ = Mutex.into_inner(move totals) }
+        assert run("/nowhere/at/all", "/nowhere", Atomic.new(false), totals) is .Err(.Unreadable(_))
+        assert run("/usr/share", "/nowhere", Atomic.new(true), totals) is .Err(.Cancelled)
+    }
+}
+
+test "folders behind the system volume's links are the real ones" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let links = leafblower.disk.firmlinks()
+        assert links.contains("/Users") && links.contains("/Applications")
+        // Small enough for a test, and it has two of them.
+        let t = test_scan("/usr", "/nowhere")
+        let found: u64 = 0
+        for link in links {
+            if !link.starts_with("/usr/") { continue }
+            let rel: str = link[5..]
+            let id = test_find(t, rel)
+            if id == std.u32.MAX { continue }
+            found += 1
+            let real = leafblower.disk.stat(link)?
+            assert t.node(id).ino == real.ino && real.ino < leafblower.disk.SEALED
+            assert t.node(id).count.to_u64() == std.sys.Fs.list(link)?.len()
+            // The rules for the Trash recognise what is behind the link as what was scanned.
+            for c in t.children_by_size(id, 0) {
+                if !t.node(c).has(leafblower.tree.MOUNT) { assert leafblower.trash.check(leafblower.trash.item(t, c), link) is .None }
+            }
+        }
+        assert found > 0
+    }
+}

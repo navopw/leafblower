@@ -1,0 +1,30 @@
+/// Tries the real macOS Trash with one file made for it: moves it there, and back again.
+/// `blood run leafblower.trash_check.main -- FOLDER`, with a folder this may write to.
+namespace leafblower.trash_check
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let args = std.os.args()
+    if args.len() != 1 { std.sys.Stdio.eprintln("usage: trash_check FOLDER"); return 64 }
+    let path = "${args[0]}/leafblower-trash-check.txt"
+    provide { leafblower.mac.Shared, leafblower.trash.Files, leafblower.disk.Sys, leafblower.mac.SystemTrash } {
+        if (try leafblower.disk.stat(path)).is_ok() { std.sys.Stdio.eprintln("$path is already there"); return 1 }
+        if (try std.sys.write_text(path, "made by Leafblower's own check")).is_err() { std.sys.Stdio.eprintln("cannot write $path"); return 1 }
+        let .Ok(made) = try leafblower.disk.stat(path) else { return 1 }
+        match try leafblower.trash.Bin.put(path) {
+            .Err(e) => { std.sys.Stdio.eprintln("not moved: ${e.reason}"); 1 }
+            .Ok(to) => {
+                let there = std.text.from_utf8_lossy(to)
+                let is_gone = (try leafblower.disk.stat(path)).is_err()
+                std.sys.Stdio.eprintln("moved to $there, gone from its place: $is_gone")
+                match try leafblower.trash.put_back(leafblower.trash.Trashed { id: 1, from: std.bytes.of_str(path), to, dev: made.dev, ino: made.ino, size: 0 }) {
+                    .Err(e) => { std.sys.Stdio.eprintln("not put back: ${e.reason}"); 1 }
+                    .Ok(()) => {
+                        let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+                        std.sys.Stdio.eprintln("put back, content intact: ${text == "made by Leafblower's own check"}")
+                        0
+                    }
+                }
+            }
+        }
+    }
+}

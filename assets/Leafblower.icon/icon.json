@@ -1,0 +1,21 @@
+{
+  "fill" : {
+    "linear-gradient" : [
+      "srgb:0.32000,0.78000,0.42000,1.00000",
+      "srgb:0.03000,0.42000,0.27000,1.00000"
+    ]
+  },
+  "groups" : [
+    {
+      "layers" : [ { "image-name" : "leaf.svg", "name" : "leaf" } ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.5 },
+      "translucency" : { "enabled" : true, "value" : 0.4 }
+    },
+    {
+      "layers" : [ { "image-name" : "wind.svg", "name" : "wind", "opacity" : 0.6 } ],
+      "shadow" : { "kind" : "neutral", "opacity" : 0.3 },
+      "translucency" : { "enabled" : true, "value" : 0.6 }
+    }
+  ],
+  "supported-platforms" : { "squares" : [ "macOS" ] }
+}

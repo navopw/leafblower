@@ -1,0 +1,62 @@
+/// Helpers that build throwaway folders, shared by the scan and trash tests.
+namespace leafblower.disk
+
+/// A temporary folder's path without links; macOS keeps them behind `/var -> /private/var`.
+pub fn test_root(t: std.test.TempDir) -> str needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.resolve(t.path())? }
+
+/// Creates `root/rel` with `bytes` bytes, and the folders around it.
+pub fn test_file(root: str, rel: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$root/$rel"
+    let end = path.len()
+    while path.byte(end - 1) != '/' { end -= 1 }
+    let folder: str = path[..end - 1]
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write(path, Vec.filled<u8>(bytes, 7))?
+}
+
+test "a stat looks at a link, not through it" {
+    provide { std.sys.Host, Sys } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let root = test_root(tmp)?
+        test_file(root, "real/a.txt", 10)?
+        std.sys.Fs.symlink("$root/real", "$root/link")?
+        assert stat("$root/real")?.file_type == .Dir
+        assert stat("$root/link")?.file_type == .Symlink
+        assert stat("$root/real/a.txt")?.file_type == .File
+        assert (try stat("$root/nothing")).is_err()
+        let z = std.bytes.of_str("$root/link")
+        z.push(0)
+        // Listing a folder never goes through a link either.
+        assert (try open_dir(z)).is_err()
+    }
+}
+
+test "a volume that says little is read as far as it goes" {
+    // One folder record the way exFAT gives it: no entry count, no inode, and nothing after it.
+    let r = std.bytes.Bytes.new()
+    for word in [42u32, CMN_RETURNED_ATTRS | CMN_NAME | CMN_OBJTYPE, 0, DIR_MOUNTSTATUS, 0, 0, 16, 2, 2, 0] { r.push_bytes([(word & 255).to_u8(), ((word >> 8) & 255).to_u8(), ((word >> 16) & 255).to_u8(), (word >> 24).to_u8()]) }
+    let raw = r.view_of().to_vec()
+    raw.push('d')
+    raw.push(0)
+    let (e, next) = decode(raw, 0)
+    assert next == 42
+    assert e is .Some(x) && x.file_type is .Dir && x.entries == std.u32.MAX && x.name_len == 1
+    // Past the end, and for a length that cannot be, there is no entry and no crash.
+    let past = decode(raw, 42)
+    assert past.0 is .None && past.1 == 42
+    raw[0] = 200
+    let odd = decode(raw, 0)
+    assert odd.0 is .None && odd.1 == 42
+}
+
+test "a volume that only knows how long a file is" {
+    // The way FAT gives it: length, but nothing about space on disk.
+    let r = std.bytes.Bytes.new()
+    for word in [50u32, CMN_RETURNED_ATTRS | CMN_NAME | CMN_OBJTYPE, 0, 0, FILE_LINKCOUNT | FILE_DATALENGTH, 0, 24, 2, 1, 1, 70000, 0] { r.push_bytes([(word & 255).to_u8(), ((word >> 8) & 255).to_u8(), ((word >> 16) & 255).to_u8(), (word >> 24).to_u8()]) }
+    let raw = r.view_of().to_vec()
+    raw.push('f')
+    raw.push(0)
+    let (e, _next) = decode(raw, 0)
+    assert e is .Some(x) && x.file_type is .File && x.allocated == 70000 && x.links == 1 && x.name_len == 1
+}

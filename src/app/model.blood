@@ -1,0 +1,688 @@
+/// What the app knows, and how it changes. No drawing and no system calls here: whatever has to
+/// happen outside is put on `App.wants`, and `run.blood` sees to it.
+namespace leafblower.app
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Welcome, Scanning, Ready }
+
+/// What the list on the right shows.
+@derive(Copy, Eq, Show)
+pub enum Tab { Contents, Largest, Rebuildable, Found }
+
+pub enum Want {
+    Scan(str)
+    PickFolder
+    Stop
+    /// Look at the selection again before asking.
+    Judge
+    Trash
+    PutBack
+    Menu
+    QuickLook(bool)
+    Reveal
+    CopyPaths
+    PrivacySettings
+    FocusSearch
+    LeaveSearch
+}
+
+@derive(Eq)
+pub enum Msg {
+    MapDown { x: f32, y: f32, right: bool, clicks: u32, add: bool }
+    MapMove { x: f32, y: f32 }
+    MapLeave
+    RowDown { id: u32, right: bool, clicks: u32, add: bool, range: bool }
+    RowHover(u32)
+    Go(u32)
+    Do(leafblower.mac.Command)
+    Pick(Tab)
+    Filter(leafblower.kind.Kind)
+    Place(u64)
+    Query(str)
+    Stop
+    Confirm
+    Cancel
+    Undo
+    CloseToast
+    Settings
+    Step(i64)
+    OpenRow
+}
+
+/// A place in the sidebar.
+pub struct Place { pub name: str, pub path: str, pub symbol: str }
+
+pub struct Toast {
+    pub text: str
+    pub is_error: bool = false
+    pub can_undo: bool = false
+    pub until_ns: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Stage { Checking, Asking, Moving }
+
+/// The question before anything is moved.
+pub struct Dialog {
+    pub stage: Stage = .Checking
+    pub verdicts: Vec<leafblower.trash.Verdict> = []
+}
+
+/// How many of the dialog's items can go, and how much they hold.
+pub fn Dialog.allowed(d: Dialog) -> (u64, u64) {
+    let n: u64 = 0
+    let bytes: u64 = 0
+    for v in d.verdicts { if v.refused is .None { n += 1; bytes += v.size } }
+    (n, bytes)
+}
+
+/// Going from one folder to another, for the eye.
+pub struct Zoom {
+    /// The view that is left, and the one that is entered: `true` when going down.
+    pub is_in: bool
+    /// Where the inner folder sits in the outer view.
+    pub tile: leafblower.layout.Rect
+    pub old: Vec<leafblower.layout.Tile>
+    pub old_dim: Vec<bool>
+    pub t: f32 = 0.0
+}
+
+/// Space around the panels at the sides.
+pub const EDGE: f32 = 8.0
+/// The columns at the sides, with that space.
+pub const SIDEBAR: f32 = 230.0
+pub const DETAILS: f32 = 324.0
+pub const TOOLBAR: f32 = 52.0
+pub const STATUS: f32 = 30.0
+pub const MARGIN: f32 = 12.0
+pub const ZOOM_NS: u64 = 280_000_000
+/// Rows the list draws; there is always a map for the rest.
+pub const ROWS: u64 = 250
+const FOUND: u64 = 250
+const TOAST_NS: u64 = 9_000_000_000
+
+pub struct App {
+    pub home: str = ""
+    pub places: Vec<Place> = []
+    pub capacity: leafblower.mac.Capacity = leafblower.mac.Capacity {}
+    pub has_full_access: bool = true
+    pub is_dark: bool = true
+    pub is_calm: bool = false
+    /// Whether there is glass behind the window: not without a window, and not for people who
+    /// asked macOS for less transparency.
+    pub is_glass: bool = false
+    pub w: f32 = 1180.0
+    pub h: f32 = 760.0
+    /// Seconds matter for dates, not for the clock on the wall.
+    pub wall_ns: i64 = 0
+    pub now_ns: u64 = 0
+
+    pub phase: Phase = .Welcome
+    pub root: str = ""
+    pub failure: str = ""
+    pub tree: leafblower.tree.Tree = leafblower.tree.Tree {}
+    pub scan_items: u64 = 0
+    pub scan_bytes: u64 = 0
+    pub scan_near: str = ""
+    pub scan_since_ns: u64 = 0
+    pub scan_took_ns: u64 = 0
+
+    pub at: u32 = 0
+    pub back: Vec<u32> = []
+    pub forward: Vec<u32> = []
+    pub tiles: Vec<leafblower.layout.Tile> = []
+    /// For each tile, whether a filter or a search leaves it out.
+    pub dim: Vec<bool> = []
+    pub zoom: Option<Zoom> = .None
+    /// The item under the pointer, on the map or in the list.
+    pub hover: Option<u32> = .None
+    pub selection: Vec<u32> = []
+    /// Where a range of rows starts, and where the arrow keys are.
+    pub anchor: u32 = 0
+
+    pub insight: leafblower.tree.Insight = leafblower.tree.Insight {}
+    pub tab: Tab = .Contents
+    pub rows: Vec<u32> = []
+    pub rows_total: u64 = 0
+    pub filter: Option<leafblower.kind.Kind> = .None
+    pub query: str = ""
+    pub found: Vec<u32> = []
+    pub found_total: u64 = 0
+    pub shows_details: bool = true
+
+    pub dialog: Option<Dialog> = .None
+    /// Which scan, or which check, an answer has to belong to.
+    pub serial: u64 = 0
+    /// The scan `tree` comes from. Ids mean nothing in any other.
+    pub scan: u64 = 0
+    pub toast: Option<Toast> = .None
+    pub trashed: Vec<Batch> = []
+    pub wants: Vec<Want> = []
+}
+
+pub fn App.map(a: App) -> leafblower.layout.Rect {
+    let details = if a.shows_details { DETAILS } else { 0.0 }
+    leafblower.layout.Rect {
+        x: SIDEBAR + MARGIN, y: TOOLBAR
+        w: std.num.max(a.w - SIDEBAR - details - 2.0 * MARGIN, 10.0), h: std.num.max(a.h - TOOLBAR - STATUS, 10.0)
+    }
+}
+
+pub fn App.is_selected(a: App, id: u32) -> bool { a.selection.contains(id) }
+
+pub fn App.selected_bytes(a: App) -> u64 {
+    let sum: u64 = 0
+    for id in leafblower.trash.outermost(a.tree, a.selection) { sum += a.tree.node(id).size }
+    sum
+}
+
+/// Lays out the map again: after a resize, a move or a change.
+pub fn App.relayout(mut a: App) {
+    let m = a.map()
+    a.tiles = leafblower.layout.layout(a.tree, a.at, leafblower.layout.Rect { w: m.w, h: m.h })
+    a.redim()
+}
+
+pub fn App.redim(mut a: App) {
+    a.dim = dimmed(a, a.tiles)
+}
+
+priv fn dimmed(a: App, tiles: Vec<leafblower.layout.Tile>) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled<bool>(tiles.len(), false)
+    if !(a.tab is .Found) && a.filter is .None && !(a.tab is .Rebuildable) { return out }
+    // Everything that has to stay bright: the matches and the folders around them.
+    let lit = Set.new<u32>()
+    let hits = Set.new<u32>()
+    if !(a.tab is .Largest | .Contents) {
+        for id in a.rows {
+            let _ = hits.insert(id)
+            let at = id
+            while at != a.at && at != 0 && lit.insert(at) { at = a.tree.node(at).parent }
+        }
+    }
+    for i in 0..tiles.len() {
+        let t = tiles[i]
+        let bright = true
+        if a.filter is .Some(k) { bright = t.shape is .Group || (!(t.shape is .Rest(_)) && a.tree.node(t.id).kind() == k) }
+        if bright && !(a.tab is .Largest | .Contents) {
+            bright = lit.contains(t.id) && !(t.shape is .Rest(_))
+            let at = t.id
+            while !bright && at != a.at && at != 0 {
+                bright = hits.contains(at)
+                at = a.tree.node(at).parent
+            }
+        }
+        out[i] = !bright
+    }
+    out
+}
+
+/// Gathers what the list shows.
+pub fn App.refresh(mut a: App) {
+    if a.insight.folder != a.at || a.insight.is_stale { a.insight = a.tree.insight(a.at, a.filter) }
+    let all: Vec<u32> = match a.tab {
+        .Contents => a.tree.children_by_size(a.at, 0)
+        .Largest => a.insight.largest.clone()
+        .Rebuildable => a.insight.rebuildable.clone()
+        .Found => a.found.clone()
+    }
+    a.rows_total = if a.tab is .Found { a.found_total } else { all.len() }
+    all.truncate(ROWS)
+    a.rows = move all
+    a.redim()
+}
+
+/// Shows another folder. `App.back` and `App.forward` are up to the caller.
+priv fn App.show(mut a: App, id: u32) {
+    if id == a.at || !a.tree.exists(id) || !a.tree.node(id).is_dir() { return }
+    let is_in = a.tree.is_inside(id, a.at)
+    let is_out = a.tree.is_inside(a.at, id)
+    let was = a.at
+    let old = std.mem.take(mut a.tiles)
+    let old_dim = std.mem.take(mut a.dim)
+    a.at = id
+    a.hover = .None
+    // Only what is on show stays selected, so no command applies to something out of sight.
+    let kept: Vec<u32> = []
+    for s in a.selection { if s != id && a.tree.is_inside(s, id) { kept.push(s) } }
+    a.selection = move kept
+    a.relayout()
+    let tile: Option<leafblower.layout.Rect> = if is_in { tile_around(a.tree, old, id) } else if is_out { tile_around(a.tree, a.tiles, was) } else { .None }
+    a.zoom = .None
+    if tile is .Some(r) && !a.is_calm {
+        a.zoom = .Some(Zoom { is_in, tile: r, old: move old, old_dim: move old_dim })
+    }
+    if a.tab is .Found { a.search() }
+    a.refresh()
+}
+
+/// The tile of `id`, or of the closest folder around it that was drawn.
+priv fn tile_around(t: leafblower.tree.Tree, tiles: Vec<leafblower.layout.Tile>, id: u32) -> Option<leafblower.layout.Rect> {
+    let at = id
+    loop {
+        for tile in tiles { if tile.id == at && !(tile.shape is .Rest(_)) { return .Some(tile.rect) } }
+        if at == 0 { return .None }
+        at = t.node(at).parent
+    }
+}
+
+pub fn App.go(mut a: App, id: u32) {
+    if id == a.at { return }
+    let was = a.at
+    a.show(id)
+    if a.at != was {
+        a.back.push(was)
+        a.forward.clear()
+    }
+}
+
+priv fn App.go_back(mut a: App) {
+    while (try a.back.pop()).ok() is .Some(id) {
+        if !a.tree.exists(id) { continue }
+        a.forward.push(a.at)
+        a.show(id)
+        return
+    }
+}
+
+priv fn App.go_forward(mut a: App) {
+    while (try a.forward.pop()).ok() is .Some(id) {
+        if !a.tree.exists(id) { continue }
+        a.back.push(a.at)
+        a.show(id)
+        return
+    }
+}
+
+/// Looks inside a folder, or inside the folder that holds a file.
+pub fn App.enter(mut a: App, id: u32) {
+    if a.phase != .Ready || !a.tree.exists(id) { return }
+    let n = a.tree.node(id)
+    a.go(if n.is_dir() && n.count > 0 { id } else { n.parent })
+}
+
+priv fn App.select(mut a: App, id: u32, add: bool) {
+    a.anchor = id
+    if !add {
+        a.selection = [id]
+        return
+    }
+    let before = a.selection.len()
+    a.selection.retain { x => x != id }
+    if a.selection.len() == before { a.selection.push(id) }
+}
+
+priv fn App.select_range(mut a: App, to: u32) {
+    let from: Option<u64> = .None
+    let end: Option<u64> = .None
+    for i in 0..a.rows.len() {
+        if a.rows[i] == a.anchor { from = .Some(i) }
+        if a.rows[i] == to { end = .Some(i) }
+    }
+    if from is .Some(x) {
+        if end is .Some(y) {
+            let (lo, hi) = if x < y { (x, y) } else { (y, x) }
+            a.selection.clear()
+            for i in lo..hi + 1 { a.selection.push(a.rows[i]) }
+            return
+        }
+    }
+    a.select(to, false)
+}
+
+/// Finds names in the current folder that contain the query, biggest first.
+pub fn App.search(mut a: App) {
+    let r = leafblower.tree.search(a.tree, a.at, a.query, FOUND)
+    a.found = move r.ids
+    a.found_total = r.total
+}
+
+/// Items an action applies to: the selection.
+pub fn App.targets(a: App) -> Vec<u32> { leafblower.trash.outermost(a.tree, a.selection) }
+
+/// Putting back would have to wait for a scan that runs.
+pub fn App.has_undo(a: App) -> bool { !a.trashed.is_empty() && a.phase != .Scanning }
+
+/// The commands that make sense now, for the menu bar.
+pub fn App.commands(a: App) -> u32 {
+    let is_asking = !(a.dialog is .None)
+    if is_asking { return 0 }
+    let bits = leafblower.mac.bit(.Open) | leafblower.mac.bit(.Home) | leafblower.mac.bit(.Inspector)
+    if a.phase == .Ready {
+        bits |= leafblower.mac.bit(.Rescan) | leafblower.mac.bit(.Find)
+        if !a.selection.is_empty() { bits |= leafblower.mac.bit(.QuickLook) | leafblower.mac.bit(.Reveal) | leafblower.mac.bit(.CopyPath) | leafblower.mac.bit(.Trash) | leafblower.mac.bit(.Clear) | leafblower.mac.bit(.Enter) }
+        if !a.back.is_empty() { bits |= leafblower.mac.bit(.Back) }
+        if !a.forward.is_empty() { bits |= leafblower.mac.bit(.Forward) }
+        if a.at != 0 { bits |= leafblower.mac.bit(.Up) }
+    }
+    bits
+}
+
+pub fn App.update(mut a: App, move msg: Msg) {
+    let is_asking = !(a.dialog is .None)
+    match move msg {
+        .Confirm => if a.dialog is .Some(d) && d.stage == .Asking && d.allowed().0 > 0 {
+            a.dialog = .Some(Dialog { stage: .Moving, verdicts: a.take_verdicts() })
+            a.wants.push(.Trash)
+        }
+        .Cancel => a.cancel()
+        .CloseToast => a.toast = .None
+        .Settings => a.wants.push(.PrivacySettings)
+        .Stop => if a.phase == .Scanning { a.wants.push(.Stop) }
+        m => if !is_asking { a.act(move m) }
+    }
+}
+
+/// Escape: closes the topmost thing that is open.
+priv fn App.cancel(mut a: App) {
+    if a.dialog is .Some(d) {
+        // Moving cannot be stopped half way.
+        if d.stage == .Checking { a.wants.push(.Stop) }
+        if d.stage != .Moving { a.dialog = .None }
+    } else if a.phase == .Scanning {
+        a.wants.push(.Stop)
+    } else if !a.query.is_empty() || a.tab is .Found {
+        a.set_query("")
+        a.wants.push(.LeaveSearch)
+    } else if !(a.filter is .None) {
+        a.set_filter(.None)
+    } else if !a.selection.is_empty() {
+        a.selection.clear()
+    } else {
+        a.toast = .None
+    }
+}
+
+priv fn App.take_verdicts(mut a: App) -> Vec<leafblower.trash.Verdict> {
+    let was: Option<Dialog> = std.mem.replace(mut a.dialog, .None)
+    match move was { .Some(d) => move d.verdicts, .None => [] }
+}
+
+priv fn App.set_filter(mut a: App, k: Option<leafblower.kind.Kind>) {
+    a.filter = k
+    a.insight.is_stale = true
+    a.refresh()
+}
+
+priv fn App.set_query(mut a: App, move q: str) {
+    let was_empty = a.query.is_empty()
+    a.query = move q
+    if a.query.is_empty() {
+        a.found.clear()
+        a.found_total = 0
+        if a.tab is .Found { a.tab = .Contents }
+    } else {
+        if was_empty { a.shows_details = true; a.relayout() }
+        a.tab = .Found
+        a.search()
+    }
+    a.refresh()
+}
+
+priv fn App.act(mut a: App, move msg: Msg) {
+    match move msg {
+        .Place(i) => if i < a.places.len() { a.wants.push(.Scan(a.places[i].path.clone())) }
+        .Do(c) => a.command(c)
+        .Undo => if a.has_undo() { a.wants.push(.PutBack) }
+        m => if a.phase == .Ready { a.browse(move m) }
+    }
+}
+
+priv fn App.browse(mut a: App, move msg: Msg) {
+    match move msg {
+        .MapMove { x, y } => {
+            if a.zoom is .None {
+                a.hover = if leafblower.layout.hit(a.tiles, x, y) is .Some(i) && !(a.tiles[i].shape is .Rest(_)) { .Some(a.tiles[i].id) } else { .None }
+            }
+        }
+        .MapLeave => a.hover = .None
+        .MapDown { x, y, right, clicks, add } => {
+            let hit = leafblower.layout.hit(a.tiles, x, y)
+            let .Some(i) = hit else {
+                if !add { a.selection.clear() }
+                return
+            }
+            let tile = a.tiles[i]
+            if tile.shape is .Rest(_) {
+                if clicks == 2 { a.go(tile.id) } else if !add { a.selection.clear() }
+                return
+            }
+            a.press(tile.id, right, clicks, add)
+        }
+        .RowDown { id, right, clicks, add, range } => if range && !right { a.select_range(id) } else { a.press(id, right, clicks, add) }
+        .RowHover(id) => a.hover = .Some(id)
+        .Go(id) => a.go(id)
+        .Pick(t) => {
+            a.tab = t
+            a.refresh()
+        }
+        .Filter(k) => a.set_filter(if a.filter == .Some(k) { .None } else { .Some(k) })
+        .Query(q) => a.set_query(move q)
+        .Step(by) => a.step(by)
+        .OpenRow => if a.selection.len() == 1 { a.enter(a.selection[0]) }
+        _ => {}
+    }
+}
+
+priv fn App.press(mut a: App, id: u32, right: bool, clicks: u32, add: bool) {
+    if right {
+        if !a.is_selected(id) { a.select(id, add) }
+        a.wants.push(.Menu)
+    } else if clicks == 2 && !add {
+        a.enter(id)
+    } else if clicks < 2 {
+        a.select(id, add)
+        a.wants.push(.QuickLook(false))
+    }
+}
+
+/// Moves the selection up or down the list.
+priv fn App.step(mut a: App, by: i64) {
+    if a.rows.is_empty() { return }
+    let at: i64 = -1
+    for i in 0..a.rows.len() { if a.rows[i] == a.anchor && a.is_selected(a.anchor) { at = i.to_i64() } }
+    let last = a.rows.len().to_i64() - 1
+    let to = if at < 0 { if by > 0 { 0 } else { last } } else { std.num.clamp(at + by, 0, last) }
+    a.select(a.rows[to.to_u64()], false)
+    a.hover = .Some(a.anchor)
+    a.wants.push(.QuickLook(false))
+}
+
+priv fn App.command(mut a: App, c: leafblower.mac.Command) {
+    match c {
+        .Open => a.wants.push(.PickFolder)
+        .Home => a.wants.push(.Scan(a.home.clone()))
+        .Dropped => {}
+        .Inspector => {
+            a.shows_details = !a.shows_details
+            a.zoom = .None
+            a.relayout()
+        }
+        _ => if a.phase == .Ready { a.ready_command(c) }
+    }
+}
+
+priv fn App.ready_command(mut a: App, c: leafblower.mac.Command) {
+    match c {
+        .Rescan => a.wants.push(.Scan(a.root.clone()))
+        .Trash => if !a.targets().is_empty() {
+            a.serial += 1
+            a.dialog = .Some(Dialog {})
+            a.wants.push(.Judge)
+        }
+        .QuickLook => a.wants.push(.QuickLook(true))
+        .Reveal => a.wants.push(.Reveal)
+        .CopyPath => a.wants.push(.CopyPaths)
+        .Back => a.go_back()
+        .Forward => a.go_forward()
+        .Up | .ZoomOut => if a.at != 0 { a.go(a.tree.node(a.at).parent) }
+        .Enter => if a.selection.len() == 1 { a.enter(a.selection[0]) }
+        .ZoomIn => if a.hover is .Some(id) { a.go(step_towards(a.tree, a.at, id)) }
+        .Find => a.wants.push(.FocusSearch)
+        .Clear => a.selection.clear()
+        _ => {}
+    }
+}
+
+/// The folder right inside `from` that holds `id`.
+fn step_towards(t: leafblower.tree.Tree, from: u32, id: u32) -> u32 {
+    let at = id
+    while at != 0 && t.node(at).parent != from { at = t.node(at).parent }
+    if at != 0 && t.node(at).is_dir() { at } else { from }
+}
+
+/// A scan has started.
+pub fn App.begin_scan(mut a: App, root: str) {
+    a.serial += 1
+    a.scan += 1
+    a.root = root.clone()
+    a.phase = .Scanning
+    a.failure = ""
+    a.scan_items = 0
+    a.scan_bytes = 0
+    a.scan_near = ""
+    a.scan_since_ns = a.now_ns
+    a.forget()
+}
+
+priv fn App.forget(mut a: App) {
+    a.tree = leafblower.tree.Tree {}
+    a.at = 0
+    a.back.clear()
+    a.forward.clear()
+    a.tiles.clear()
+    a.dim.clear()
+    a.zoom = .None
+    a.hover = .None
+    a.selection.clear()
+    a.rows.clear()
+    a.rows_total = 0
+    a.found.clear()
+    a.query = ""
+    a.filter = .None
+    a.tab = .Contents
+    a.insight = leafblower.tree.Insight {}
+    a.dialog = .None
+}
+
+/// What has been counted so far, as a tree that can be drawn.
+pub fn App.show_progress(mut a: App, move t: leafblower.scan.Totals) {
+    if a.phase != .Scanning { return }
+    a.scan_items = t.items
+    a.scan_bytes = t.bytes
+    let nodes: Vec<leafblower.tree.Node> = Vec.with_capacity<leafblower.tree.Node>(t.live.len())
+    for l in t.live {
+        nodes.push(leafblower.tree.Node {
+            size: l.bytes, parent: l.parent, first: l.first, count: l.count, name_at: l.name_at, name_len: l.name_len
+            bits: leafblower.tree.DIR | leafblower.tree.kind_bits(leafblower.kind.from_index(l.biggest & 7))
+        })
+    }
+    a.tree = leafblower.tree.Tree { root_path: a.root.clone(), nodes: move nodes, names: move t.names }
+    a.tree.finish()
+    if !a.tree.is_empty() { a.scan_near = std.text.from_utf8_lossy(a.tree.path(t.near)) }
+    a.relayout()
+}
+
+pub fn App.end_scan(mut a: App, move r: Result<leafblower.tree.Tree, leafblower.scan.Failure>) {
+    a.forget()
+    a.scan_took_ns = a.now_ns - a.scan_since_ns
+    match move r {
+        .Ok(t) => {
+            a.tree = move t
+            a.phase = .Ready
+            a.insight.is_stale = true
+            a.relayout()
+            a.refresh()
+        }
+        .Err(f) => {
+            a.phase = .Welcome
+            match f {
+                .Cancelled => {}
+                .Unreadable(code) => a.failure = if code == std.os.EPERM || code == std.os.EACCES { "macOS does not let Leafblower read “${leafblower.format.tilde(a.root, a.home)}”." } else { "“${leafblower.format.tilde(a.root, a.home)}” could not be read." }
+            }
+        }
+    }
+}
+
+/// The checks before the question are done.
+pub fn App.ask(mut a: App, move verdicts: Vec<leafblower.trash.Verdict>) {
+    if a.dialog is .Some(d) && d.stage == .Checking { a.dialog = .Some(Dialog { stage: .Asking, verdicts: move verdicts }) }
+}
+
+/// The items are in the Trash, except those that failed.
+pub fn App.moved(mut a: App, move batch: Batch, failed: Vec<str>) {
+    a.dialog = .None
+    let bytes: u64 = 0
+    for t in batch.items { bytes += t.size }
+    let n = batch.items.len()
+    if batch.scan == a.scan {
+        for t in batch.items { a.tree.remove(t.id) }
+        a.settle()
+    }
+    batch.items.retain { t => !t.to.is_empty() }
+    let can_undo = !batch.items.is_empty()
+    if can_undo { a.trashed.push(move batch) }
+    let text = if failed.is_empty() {
+        "Moved ${leafblower.format.items(n)} to the Trash, ${leafblower.format.size(bytes)}. Empty it to free the space."
+    } else if n == 0 {
+        "Nothing was moved. ${failed[0]}"
+    } else {
+        "Moved ${leafblower.format.items(n)} to the Trash, ${failed.len()} could not be moved. ${failed[0]}"
+    }
+    a.say(Toast { text: move text, is_error: !failed.is_empty(), can_undo })
+}
+
+pub fn App.put_back(mut a: App, scan: u64, ids: Vec<u32>, failed: Vec<str>) {
+    let is_here = scan == a.scan
+    if is_here {
+        for id in ids { a.tree.restore(id) }
+        a.settle()
+        a.selection.clear()
+        for id in ids { if a.tree.is_inside(id, a.at) { a.selection.push(id) } }
+    }
+    let hint = if is_here { "" } else { " Scan again to see it here." }
+    let text = if failed.is_empty() { "Put back ${leafblower.format.items(ids.len())}.$hint" } else { "${failed.len()} could not be put back. ${failed[0]}" }
+    a.say(Toast { text: move text, is_error: !failed.is_empty() })
+}
+
+pub fn App.say(mut a: App, move t: Toast) {
+    a.toast = .Some(Toast { until_ns: a.now_ns + TOAST_NS, ..t })
+}
+
+/// After items came or went.
+priv fn App.settle(mut a: App) {
+    let kept: Vec<u32> = []
+    for id in a.selection { if a.tree.exists(id) { kept.push(id) } }
+    a.selection = move kept
+    a.hover = .None
+    a.zoom = .None
+    while !a.tree.exists(a.at) { a.at = a.tree.node(a.at).parent }
+    a.insight.is_stale = true
+    if a.tab is .Found { a.search() }
+    a.relayout()
+    a.refresh()
+}
+
+/// Moves time on. Whether that changed what there is to see.
+pub fn App.tick(mut a: App, now_ns: u64) -> bool {
+    let passed = if now_ns > a.now_ns { now_ns - a.now_ns } else { 0 }
+    a.now_ns = now_ns
+    let is_over = if a.toast is .Some(t) { now_ns > t.until_ns } else { false }
+    if is_over { a.toast = .None }
+    if a.zoom is .Some(z) {
+        // A frame that took long still shows a step, not a jump.
+        let step = std.num.min(passed, 34_000_000).to_f32() / ZOOM_NS.to_f32()
+        let t = z.t + step
+        if t >= 1.0 { a.zoom = .None } else { a.set_zoom(t) }
+        return true
+    }
+    is_over
+}
+
+priv fn App.set_zoom(mut a: App, t: f32) {
+    let z: Option<Zoom> = std.mem.replace(mut a.zoom, .None)
+    if move z is .Some(x) {
+        x.t = t
+        a.zoom = .Some(move x)
+    }
+}

@@ -6,15 +6,41 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-15
+    # The app icon needs Xcode 26.
+    runs-on: macos-26
+    timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v7
 
+      - name: Install Blood
+        run: |
+          # The installer checks the toolchain against the release's SHA-256 sums.
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/427981f4d5a53da52eaa1f70b75170bd23c2de46/tools/install/install.sh
+          sh install.sh --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check
+        run: blood check && blood lint
+
       - name: Test
-        run: swift test
+        run: blood test
 
       - name: Build
-        run: swift build
+        run: |
+          ./build.sh
+          codesign --verify --deep --strict build/Leafblower.app
+          build/leafblower --time /usr/share
+
+      - name: Package
+        run: ditto -c -k --sequesterRsrc --keepParent build/Leafblower.app Leafblower.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Leafblower
+          path: Leafblower.zip

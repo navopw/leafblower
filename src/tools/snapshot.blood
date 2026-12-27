@@ -1,0 +1,84 @@
+/// Draws the app without a window, for looking at it and for the pictures in the README:
+/// `blood run leafblower.snapshot.main -- FOLDER OUT_DIR`. Reads FOLDER; moves nothing.
+namespace leafblower.snapshot
+
+struct Shot { sh: ui.Window, scene: ui.Scene<leafblower.app.Msg>, app: leafblower.app.App }
+
+fn Shot.save(mut s: Shot, dir: str, name: str) needs { ui.WindowHost, std.sys.Stdio, std.sys.Clock } {
+    let _ = s.sh.set_theme(if s.app.is_dark { .Dark } else { .Light })
+    for _i in 0..12u64 {
+        s.scene.invalidate()
+        let start = std.perf.now_ns()
+        let kind = s.scene.step_host_with(s.app, mut s.sh, leafblower.app.draw)
+        let drawn = std.perf.now_ns()
+        let _ = s.sh.present(mut s.scene, kind, true)
+        if _i == 11 { std.sys.Stdio.eprintln("$name: ${s.app.tiles.len()} tiles, draw ${(drawn - start) / 1000} us, present ${(std.perf.now_ns() - drawn) / 1000} us") }
+        // Icons load in the background.
+        let _ = s.sh.post_event(ui.engine.EV_TICK, 0, 0, 0)
+        let ev: [ui.engine.HostEvent; 8] = [ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 }; 8]
+        let n = s.sh.poll(0, mut ev)
+        for k in 0..n { let _ = ui.engine.route_event_step_with(mut s.sh, ev[k], mut s.scene, mut s.app, leafblower.app.draw, leafblower.app.on) }
+        std.sys.Clock.sleep(std.time.millis(35))
+    }
+    let _ = s.sh.screenshot("$dir/$name.png")
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
+    let args = std.os.args()
+    if args.len() != 2 { std.sys.Stdio.eprintln("usage: snapshot FOLDER OUT_DIR"); return 64 }
+    let (root, dir) = (args[0].clone(), args[1].clone())
+    provide { ui.WindowHost, leafblower.disk.Sys, leafblower.mac.Native, std.tasks.PoolTasks } {
+        let app = leafblower.app.App { home: root.clone(), w: 1280.0, h: 800.0, wall_ns: std.sys.Clock.wall().ns, now_ns: std.perf.now_ns(), has_full_access: false }
+        app.places = leafblower.app.places(root)
+        app.places.retain { p => p.symbol != "externaldrive.fill" }
+        app.capacity = leafblower.mac.capacity(root)
+        let sh = ui.Window.open(app.w, app.h, "Leafblower", .Dark, ui.SurfaceMode.Headless {})
+        if !sh.is_open() { return 2 }
+        let s = Shot { sh: move sh, scene: ui.Scene.open<leafblower.app.Msg>(1024, app.w, app.h), app: move app }
+        s.save(dir, "1-welcome")
+
+        let totals = Mutex.new(leafblower.scan.Totals {})
+        s.app.begin_scan(root)
+        let r = leafblower.scan.run(root, root, Atomic.new(false), totals)
+        s.app.now_ns += 2_000_000_000
+        s.app.show_progress(leafblower.scan.read(totals))
+        let _ = Mutex.into_inner(move totals)
+        s.save(dir, "2-scanning")
+        s.app.end_scan(move r)
+        s.save(dir, "3-map")
+
+        if s.app.rows.is_empty() { return 1 }
+        s.app.update(.RowDown { id: s.app.rows[0], right: false, clicks: 1, add: false, range: false })
+        s.app.update(.Pick(.Rebuildable))
+        s.save(dir, "4-rebuildable")
+        s.app.is_dark = false
+        s.app.update(.Pick(.Largest))
+        s.save(dir, "5-light")
+        s.app.update(.Filter(s.app.tree.node(0).kind()))
+        s.save(dir, "6-filter")
+        s.app.update(.Cancel)
+        s.app.is_dark = true
+        s.app.update(.Query("a"))
+        s.save(dir, "7-search")
+        s.app.update(.Cancel)
+        s.app.update(.Do(.Trash))
+        let verdicts: Vec<leafblower.trash.Verdict> = []
+        for id in s.app.targets() { verdicts.push(leafblower.trash.judge(leafblower.trash.item(s.app.tree, id), root, Atomic.new(false))) }
+        s.app.ask(move verdicts)
+        s.save(dir, "8-dialog")
+        s.app.update(.Cancel)
+        // Something to undo, for the button.
+        s.app.trashed.push(leafblower.app.Batch { scan: 0, items: [] })
+        s.app.say(leafblower.app.Toast { text: "Moved 3 items to the Trash, 4.21 GB. Empty it to free the space.", can_undo: true })
+        s.app.enter(s.app.rows[0])
+        s.app.zoom = .None
+        s.save(dir, "9-inside")
+        s.app.toast = .None
+        s.app.resize(1000.0, 540.0)
+        s.sh.set_logical_size(1000, 540)
+        let _ = s.sh.post_event(ui.engine.EV_RESIZE, 0, 1000 * 16, 540 * 16)
+        s.save(dir, "10-smallest")
+        s.sh.close()
+    }
+    0
+}

@@ -1,0 +1,153 @@
+/// What only AppKit can do, through `mac/leafblower_mac.m`.
+namespace leafblower.mac
+
+/// Main thread only.
+pub extern service Native {
+    priv fn install(host: u64) = "lb_install"
+    priv fn enable(commands: u32) = "lb_enable"
+    priv fn item_menu(is_folder: i32, count: i32) -> i32 = "lb_item_menu"
+    priv fn take_dropped(mut out: [u8]) -> i64 = "lb_take_dropped"
+    priv fn pick_folder(mut out: [u8]) -> i64 = "lb_pick_folder"
+    priv fn is_dark() -> i32 = "lb_is_dark"
+    priv fn reduces_motion() -> i32 = "lb_reduces_motion"
+    priv fn see_through(on: i32) = "lb_see_through"
+    priv fn reduces_transparency() -> i32 = "lb_reduces_transparency"
+    priv fn reveal(@ptr paths: [u8], count: u32) = "lb_reveal"
+    priv fn quick_look(@ptr paths: [u8], count: u32, toggle: i32) = "lb_quick_look"
+    priv fn capacity(@ptr path: [u8], mut total: u64, mut available: u64) -> i32 = "lb_capacity"
+    priv fn volumes(mut out: [u8]) -> i64 = "lb_volumes"
+    priv fn has_full_access() -> i32 = "lb_has_full_access"
+    priv fn open_privacy_settings() = "lb_open_privacy_settings"
+}
+
+/// Safe from any thread.
+pub shareable extern service Shared {
+    priv fn trash(@ptr path: [u8], mut out: [u8]) -> i64 = "lb_trash"
+    priv fn is_in_icloud(@ptr path: [u8]) -> i32 = "lb_is_in_icloud"
+    priv fn post_event(host: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 = "blood_ui_post_event"
+}
+
+/// Same numbers as in `mac/leafblower_mac.m`.
+@derive(Copy, Eq, Show)
+pub enum Command {
+    None, Open, Rescan, Trash, QuickLook, Reveal, CopyPath, Back, Forward, Up, Enter, Home, Find
+    Inspector, ZoomIn, ZoomOut, Dropped
+    /// Light or dark, accessibility settings, or the mounted volumes changed.
+    System
+    Clear
+}
+
+const COMMANDS: [Command; 19] = [
+    .None, .Open, .Rescan, .Trash, .QuickLook, .Reveal, .CopyPath, .Back, .Forward, .Up, .Enter, .Home, .Find
+    .Inspector, .ZoomIn, .ZoomOut, .Dropped, .System, .Clear
+]
+
+pub fn command(n: u32) -> Command { if n.to_u64() < COMMANDS.len() { COMMANDS[n.to_u64()] } else { .None } }
+
+pub fn bit(c: Command) -> u32 {
+    for i in 0..COMMANDS.len() { if COMMANDS[i] == c { return 1u32 << i.to_u32() } }
+    0
+}
+
+/// Longer paths do not exist on macOS, with room for a list of them.
+const PATH_ROOM: u64 = 8192
+
+pub fn install(host: u64) needs { Native } { Native.install(host) }
+pub fn enable(commands: u32) needs { Native } { Native.enable(commands) }
+pub fn is_dark() -> bool needs { Native } { Native.is_dark() != 0 }
+pub fn reduces_motion() -> bool needs { Native } { Native.reduces_motion() != 0 }
+/// Takes away the window's own backing, so glass shows what is behind it, or puts it back.
+pub fn see_through(on: bool) needs { Native } { Native.see_through(if on { 1 } else { 0 }) }
+pub fn reduces_transparency() -> bool needs { Native } { Native.reduces_transparency() != 0 }
+pub fn has_full_access() -> bool needs { Native } { Native.has_full_access() != 0 }
+pub fn open_privacy_settings() needs { Native } { Native.open_privacy_settings() }
+
+/// Shows the menu for the item under the pointer; returns what was chosen.
+pub fn item_menu(is_folder: bool, count: u64) -> Command needs { Native } {
+    command(Native.item_menu(if is_folder { 1 } else { 0 }, count.to_i32()).to_u32())
+}
+
+priv fn text(buf: std.bytes.Bytes, n: i64) -> Option<str> {
+    if n <= 0 { return .None }
+    (try buf.to_str_range(0, n.to_u64())).ok()
+}
+
+/// The folder last dropped on the window or the Dock icon.
+pub fn dropped() -> Option<str> needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(PATH_ROOM)
+    let n = Native.take_dropped(mut buf.slice_mut(0, PATH_ROOM))
+    text(buf, n)
+}
+
+/// Asks for a folder and waits for the answer.
+pub fn pick_folder() -> Option<str> needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(PATH_ROOM)
+    let n = Native.pick_folder(mut buf.slice_mut(0, PATH_ROOM))
+    text(buf, n)
+}
+
+pub fn volumes() -> Vec<str> needs { Native } {
+    let buf = std.bytes.Bytes.zeroed(PATH_ROOM)
+    let n = Native.volumes(mut buf.slice_mut(0, PATH_ROOM)).to_u64()
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..n {
+        if buf.byte(i) != 0 { continue }
+        if (try buf.to_str_range(from, i)).ok() is .Some(path) { out.push(path) }
+        from = i + 1
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct Capacity { pub total: u64 = 0, pub available: u64 = 0 }
+
+pub fn capacity(path: str) -> Capacity needs { Native } {
+    let z = std.bytes.of_str(path)
+    z.push(0)
+    let c = Capacity {}
+    let _ = Native.capacity(z, mut c.total, mut c.available)
+    c
+}
+
+priv fn joined(paths: Vec<Vec<u8>>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for p in paths { out.push_bytes(p); out.push_byte(0) }
+    out.push_byte(0)
+    out
+}
+
+pub fn reveal(paths: Vec<Vec<u8>>) needs { Native } { Native.reveal(joined(paths), paths.len().to_u32()) }
+
+/// Opens Quick Look on the items; with `toggle`, closes it if it is open. Without, only an open
+/// panel follows along.
+pub fn quick_look(paths: Vec<Vec<u8>>, toggle: bool) needs { Native } {
+    Native.quick_look(joined(paths), paths.len().to_u32(), if toggle { 1 } else { 0 })
+}
+
+/// Makes a waiting event loop look around.
+pub fn wake(host: u64) needs { Shared } { let _ = Shared.post_event(host, 9, 0, 0, 0) }
+
+/// Whether iCloud keeps the item, wherever it is.
+pub fn is_in_icloud(path: [u8]) -> bool needs { Shared } {
+    let z = path.to_vec()
+    z.push(0)
+    Shared.is_in_icloud(z) != 0
+}
+
+/// Moves one item to the macOS Trash. `trashItemAtURL:` moves; it has no mode that deletes.
+priv fn trash_item(path: [u8]) -> Vec<u8> needs { Shared } fails { leafblower.trash.Failed } {
+    let z = path.to_vec()
+    z.push(0)
+    let buf = std.bytes.Bytes.zeroed(PATH_ROOM)
+    let n = Shared.trash(z, mut buf.slice_mut(0, PATH_ROOM))
+    if n < 0 {
+        let end = buf.view_of().find_byte(0, PATH_ROOM, 0)
+        fail leafblower.trash.Failed { reason: std.text.from_utf8_lossy(buf.view_range(0, end)) }
+    }
+    buf.view_range(0, n.to_u64()).to_vec()
+}
+
+pub layer leafblower.mac.SystemTrash: leafblower.trash.Bin needs { Shared } {
+    fn put(path: [u8]) -> Vec<u8> fails { leafblower.trash.Failed } { trash_item(path)? }
+}

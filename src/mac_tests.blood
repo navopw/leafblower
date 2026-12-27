@@ -1,0 +1,16 @@
+namespace leafblower.mac
+
+test "the look follows the system, even before there is a window" {
+    provide { std.sys.Host, Native } {
+        // Prints `Dark`, or fails when the system is light.
+        let ask = std.sys.Command { args: ["read", "-g", "AppleInterfaceStyle"], ..std.sys.command("/usr/bin/defaults") }
+        let system = std.sys.Process.run_status(ask)?.stdout.trim()
+        assert is_dark() == (system == "Dark")
+    }
+}
+
+test "commands keep their numbers" {
+    assert command(1) == .Open && command(3) == .Trash && command(18) == .Clear
+    assert command(0) == .None && command(99) == .None
+    assert bit(.Trash) == 8
+}

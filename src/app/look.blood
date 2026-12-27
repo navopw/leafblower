@@ -1,0 +1,120 @@
+/// Colours, glass and text styles, for light and dark.
+namespace leafblower.app
+
+pub struct Look {
+    pub theme: ui.tokens.Theme
+    pub is_dark: bool
+    /// Whether macOS puts Liquid Glass behind the window. Without, every surface is opaque.
+    pub is_glass: bool
+    /// Over the whole window. On glass only a tint, so text stays readable on any desktop.
+    pub ground: ui.Color
+    /// What `ground` looks like where it has to be opaque, for mixing.
+    pub bg: ui.Color
+    /// The two panels at the sides.
+    pub panel: ui.Color
+    /// Controls that lie on the ground.
+    pub control: ui.Color
+    /// Sheets and pills that float over the map, which shows through blurred.
+    pub float: ui.Color
+    pub line: ui.Color
+    /// The light a glass edge catches.
+    pub rim: ui.Color
+    pub text: ui.Color
+    pub quiet: ui.Color
+    pub faint: ui.Color
+    pub accent: ui.Color
+    pub danger: ui.Color
+    pub warn: ui.Color
+    /// Laid over a surface when the pointer is on it, or it is picked. The GPU blends in linear
+    /// light, where a little white goes a long way.
+    pub hover: ui.Color
+    pub press: ui.Color
+}
+
+fn white(a: f32) -> ui.Color { ui.Color.from_rgb(0xffffff, a) }
+fn black(a: f32) -> ui.Color { ui.Color.from_rgb(0x000000, a) }
+
+pub fn Look.of(a: App) -> Look {
+    let is_dark = a.is_dark
+    let is_glass = a.is_glass
+    if is_dark {
+        Look {
+            theme: .Dark, is_dark, is_glass
+            ground: ui.Color.from_rgb(0x101215, if is_glass { 0.82 } else { 1.0 }), bg: ui.Color.from_rgb(0x16181b, 1.0)
+            panel: if is_glass { white(0.013) } else { ui.Color.from_rgb(0x202327, 1.0) }
+            control: if is_glass { white(0.035) } else { ui.Color.from_rgb(0x2a2e33, 1.0) }
+            float: ui.Color.from_rgb(0x24282d, if is_glass { 0.66 } else { 1.0 })
+            line: white(0.055), rim: white(0.34)
+            text: ui.Color.from_rgb(0xf3f5f7, 1.0), quiet: ui.Color.from_rgb(if is_glass { 0xced4da } else { 0xb3bac2 }, 1.0), faint: ui.Color.from_rgb(if is_glass { 0xbac1c8 } else { 0x8b939c }, 1.0)
+            accent: ui.Color.from_rgb(0x46b47d, 1.0), danger: ui.Color.from_rgb(0xff7a70, 1.0), warn: ui.Color.from_rgb(0xe9b45a, 1.0)
+            hover: white(0.022), press: white(0.05)
+        }
+    } else {
+        Look {
+            theme: .Light, is_dark, is_glass
+            ground: ui.Color.from_rgb(if is_glass { 0xe4e8ec } else { 0xffffff }, if is_glass { 0.62 } else { 1.0 }), bg: ui.Color.from_rgb(0xffffff, 1.0)
+            panel: if is_glass { white(0.50) } else { ui.Color.from_rgb(0xeef0f2, 1.0) }
+            control: if is_glass { white(0.66) } else { ui.Color.from_rgb(0xe6e9ec, 1.0) }
+            float: ui.Color.from_rgb(0xfafbfc, if is_glass { 0.68 } else { 1.0 })
+            line: black(0.14), rim: white(0.95)
+            text: ui.Color.from_rgb(0x1b1e21, 1.0), quiet: ui.Color.from_rgb(if is_glass { 0x3d454d } else { 0x4b535c }, 1.0), faint: ui.Color.from_rgb(if is_glass { 0x545c65 } else { 0x6d757e }, 1.0)
+            accent: ui.Color.from_rgb(0x1f7a4d, 1.0), danger: ui.Color.from_rgb(0xc2382e, 1.0), warn: ui.Color.from_rgb(0x9a6700, 1.0)
+            hover: black(if is_glass { 0.09 } else { 0.07 }), press: black(if is_glass { 0.17 } else { 0.14 })
+        }
+    }
+}
+
+/// White text is readable on every one of these.
+pub fn Look.kind(l: Look, k: leafblower.kind.Kind) -> ui.Color {
+    let rgb: u32 = match k {
+        .Media => 0xb8447c
+        .Archive => 0xa3660f
+        .App => 0x3a6bd0
+        .Data => 0x7b56d4
+        .Code => 0x22845c
+        .Document => 0x1c7ca3
+        .Other => 0x646d78
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+/// A font size in points with a face.
+pub fn font(size: f32, face: u8) -> ui.Font { ui.Font.sized(size, face) }
+
+pub fn Look.ink(l: Look, size: f32, face: u8, c: ui.Color) -> ui.Style { ui.Style { font: font(size, face), color: .Some(c) } }
+
+const RIM: ui.GlassRim = ui.GlassRim { width: 0.75, glow_spread: 5.0, glow: 0.0, prism: 0.0, sheen: 0.7, corner: 0.6, wash: 0.0 }
+
+/// A sheet of glass lying in the window. Dark glass shows its edge by the light it catches; on
+/// light glass that would be white on white, so there a hairline and a soft shadow do it.
+fn Look.sheet(l: Look, fill: ui.Color, radius: f32) -> ui.Style {
+    l.edge(ui.Style { corners: .Squircle, radius, bg: .Some(fill) }, .Surface)
+}
+
+/// A capsule for controls.
+fn Look.capsule(l: Look, fill: ui.Color) -> ui.Style { l.edge(ui.Style { corners: .Capsule, bg: .Some(fill) }, .Pill) }
+
+priv fn Look.edge(l: Look, s: ui.Style, shape: ui.Glass) -> ui.Style {
+    if !l.is_glass { return ui.Style { border_w: 1.0, border: .Some(l.line), ..s } }
+    if l.is_dark { return ui.Style { glass: shape, glass_rim: .Some(RIM), border_w: 0.75, border: .Some(l.rim.scale_alpha(0.55)), ..s } }
+    ui.Style { border_w: 0.5, border: .Some(l.line), shadow_blur: 10.0, shadow_dy: 2.0, shadow_alpha: 0.10, ..s }
+}
+
+/// Glass that floats over everything and blurs and bends what is below. The shader keeps the
+/// rim's light where a shadow would go, so `Look.shadow` belongs around it.
+fn Look.floating(l: Look, radius: Option<f32>) -> ui.Style {
+    let rim = ui.GlassRim { glow: if l.is_dark { 0.05 } else { 0.10 }, ..RIM }
+    let s = ui.Style {
+        overlay: true, blocks_input: true, frost: 1.0, glass: .Surface, glass_rim: .Some(rim), bg: .Some(l.float)
+        border_w: 0.75, border: .Some(l.rim), corners: .Capsule
+    }
+    if radius is .Some(r) { ui.Style { corners: .Squircle, radius: r, ..s } } else { s }
+}
+
+fn Look.shadow(l: Look, radius: Option<f32>, blur: f32) -> ui.Style {
+    let s = ui.Style {
+        overlay: true, blocks_input: false, corners: .Capsule, pad: ui.Insets.all(0.5), border_w: 0.5, border: .Some(black(if l.is_dark { 0.55 } else { 0.10 }))
+        shadow_blur: blur, shadow_dy: blur / 3.0, shadow_alpha: if l.is_dark { 0.50 } else { 0.22 }, fade_enter: true, fade_exit: true
+    }
+    if radius is .Some(r) { ui.Style { corners: .Squircle, radius: r + 0.5, ..s } } else { s }
+}

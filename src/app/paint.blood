@@ -1,0 +1,146 @@
+/// Drawing the map: flat marks on one node, so ten thousand tiles cost one pass over an array.
+namespace leafblower.app
+
+/// Moves rectangles so that `from` lands on `to`.
+@derive(Copy)
+struct Shift { from: leafblower.layout.Rect, to: leafblower.layout.Rect }
+
+fn Shift.apply(s: Shift, r: leafblower.layout.Rect) -> leafblower.layout.Rect {
+    let kx = s.to.w / s.from.w
+    let ky = s.to.h / s.from.h
+    leafblower.layout.Rect {
+        x: s.to.x + (r.x - s.from.x) * kx, y: s.to.y + (r.y - s.from.y) * ky, w: r.w * kx, h: r.h * ky
+    }
+}
+
+fn between(a: leafblower.layout.Rect, b: leafblower.layout.Rect, t: f32) -> leafblower.layout.Rect {
+    leafblower.layout.Rect {
+        x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, w: a.w + (b.w - a.w) * t, h: a.h + (b.h - a.h) * t
+    }
+}
+
+fn ease(t: f32) -> f32 {
+    let u = 1.0 - t
+    1.0 - u * u * u
+}
+
+@derive(Copy)
+struct Layer { shift: Shift, alpha: f32, has_text: bool }
+
+/// Paints the map into the open group, which has the map's size.
+pub fn paint_map(a: App, l: Look, mut v: ui.View<Msg>) {
+    let m = a.map()
+    let full = leafblower.layout.Rect { w: m.w, h: m.h }
+    let still = Shift { from: full, to: full }
+    let .Some(z) = a.zoom else {
+        paint_tiles(a, l, a.tiles, a.dim, Layer { shift: still, alpha: 1.0, has_text: true }, mut v)
+        paint_marks(a, l, mut v)
+        return
+    }
+    let t = ease(z.t)
+    // The outer view grows away while the inner one opens out of its tile, or the other way round.
+    let at = if z.is_in { between(z.tile, full, t) } else { between(full, z.tile, t) }
+    let outer = Layer { shift: Shift { from: z.tile, to: at }, alpha: if z.is_in { 1.0 - t } else { t }, has_text: !z.is_in && z.t > 0.7 }
+    let inner = Layer { shift: Shift { from: full, to: at }, alpha: if z.is_in { t } else { 1.0 - t }, has_text: z.is_in && z.t > 0.7 }
+    if z.is_in {
+        paint_tiles(a, l, z.old, z.old_dim, outer, mut v)
+        paint_tiles(a, l, a.tiles, a.dim, inner, mut v)
+    } else {
+        paint_tiles(a, l, a.tiles, a.dim, outer, mut v)
+        paint_tiles(a, l, z.old, z.old_dim, inner, mut v)
+    }
+}
+
+fn to_ui(r: leafblower.layout.Rect) -> ui.Rect { ui.Rect.new(r.x, r.y, r.w, r.h) }
+
+fn corner(r: leafblower.layout.Rect, most: f32) -> f32 {
+    let short = if r.w < r.h { r.w } else { r.h }
+    if short > most * 4.0 { most } else { short / 4.0 }
+}
+
+/// Deeper folders step up from the background, so nesting reads without lines. Opaque, because
+/// see-through layers would add up to near white after a few levels.
+fn group_fill(l: Look, depth: u32) -> ui.Color {
+    let step = std.num.min(depth, 7).to_f32()
+    if l.is_dark { ui.Color.over_srgb(l.bg, ui.Color.from_rgb(0xdfe8f0, 1.0), 0.085 + 0.032 * step) }
+        else { ui.Color.over_srgb(l.bg, ui.Color.from_rgb(0x1b2a38, 1.0), 0.05 + 0.028 * step) }
+}
+
+fn paint_tiles(a: App, l: Look, tiles: Vec<leafblower.layout.Tile>, dim: Vec<bool>, layer: Layer, mut v: ui.View<Msg>) {
+    let m = a.map()
+    for i in 0..tiles.len() {
+        let tile = tiles[i]
+        let r = layer.shift.apply(tile.rect)
+        if r.x > m.w || r.y > m.h || r.x + r.w < 0.0 || r.y + r.h < 0.0 { continue }
+        let is_dim = i < dim.len() && dim[i]
+        let fill = match tile.shape {
+            .Group => group_fill(l, tile.depth)
+            .Rest(_) => ui.Color.from_rgb(if l.is_dark { 0xffffff } else { 0x000000 }, 0.05)
+            .Leaf => {
+                let k = l.kind(a.tree.node(tile.id).kind())
+                // Neighbours of one kind differ a little, so their edges stay visible.
+                let lift = ((tile.id * 7) % 5).to_f32() * 0.022
+                ui.Color.over_srgb(k, ui.Color.from_rgb(0xffffff, 1.0), lift)
+            }
+        }
+        let strength = if is_dim && !(tile.shape is .Group) { 0.16 } else { 1.0 }
+        let _ = v.paint_rect(ui.PaintRect { at: to_ui(r), fill: fill.scale_alpha(layer.alpha * strength), radius: corner(r, if tile.shape is .Group { 11.0 } else { 8.0 }) })
+    }
+    if !layer.has_text { return }
+    let white = ui.Color.from_rgb(0xffffff, 1.0)
+    for i in 0..tiles.len() {
+        let tile = tiles[i]
+        let r = layer.shift.apply(tile.rect)
+        if r.w < 38.0 || r.h < 17.0 { continue }
+        let is_dim = i < dim.len() && dim[i]
+        let fade = if is_dim { 0.35 } else { 1.0 }
+        match tile.shape {
+            .Group => {
+                let size = leafblower.format.size(a.tree.node(tile.id).size)
+                let room = r.w - 14.0
+                let size_w: f32 = if room > 130.0 { 66.0 } else { 0.0 }
+                let _ = v.paint_text(a.tree.name(tile.id), ui.PaintText {
+                    at: ui.Rect.new(r.x + 7.0, r.y + 2.0, room - size_w, 16.0), color: l.text.scale_alpha(fade), font: font(11.0, ui.FACE_SEMIBOLD)
+                })
+                if size_w > 0.0 {
+                    let _ = v.paint_text(size, ui.PaintText {
+                        at: ui.Rect.new(r.x + 7.0 + room - size_w, r.y + 2.5, size_w, 15.0), color: l.quiet.scale_alpha(fade)
+                        font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Right)
+                    })
+                }
+            }
+            .Leaf => {
+                let n = a.tree.node(tile.id)
+                let _ = v.paint_text(a.tree.name(tile.id), ui.PaintText {
+                    at: ui.Rect.new(r.x + 6.0, r.y + 4.0, r.w - 12.0, 15.0), color: white.scale_alpha(0.96 * fade), font: font(11.0, ui.FACE_MEDIUM)
+                })
+                if r.h >= 36.0 {
+                    let _ = v.paint_text(leafblower.format.size(n.size), ui.PaintText {
+                        at: ui.Rect.new(r.x + 6.0, r.y + 18.5, r.w - 12.0, 14.0), color: white.scale_alpha(0.74 * fade), font: font(10.5, ui.FACE_REGULAR)
+                    })
+                }
+            }
+            .Rest(n) => if r.w > 70.0 {
+                let _ = v.paint_text("${leafblower.format.count(n.to_u64())} smaller", ui.PaintText {
+                    at: ui.Rect.new(r.x + 6.0, r.y + 4.0, r.w - 12.0, 14.0), color: l.faint, font: font(10.5, ui.FACE_REGULAR)
+                })
+            }
+        }
+    }
+}
+
+/// Outlines for what is selected and what is under the pointer.
+fn paint_marks(a: App, l: Look, mut v: ui.View<Msg>) {
+    let ring = if l.is_dark { ui.Color.from_rgb(0xffffff, 1.0) } else { ui.Color.from_rgb(0x111315, 1.0) }
+    for tile in a.tiles {
+        if tile.shape is .Rest(_) { continue }
+        let is_hover = a.hover == .Some(tile.id)
+        let is_picked = a.is_selected(tile.id)
+        if !is_hover && !is_picked { continue }
+        let r = tile.rect
+        let _ = v.paint_rect(ui.PaintRect {
+            at: to_ui(r), fill: ring.with_alpha((if is_picked { 1.0 } else { 0.5 }) * (if l.is_dark { 0.055 } else { 0.16 })), radius: corner(r, if tile.shape is .Group { 11.0 } else { 8.0 })
+            border_w: if is_picked { 2.5 } else { 1.0 }, border_color: ring.with_alpha(if is_picked { 1.0 } else { 0.75 })
+        })
+    }
+}

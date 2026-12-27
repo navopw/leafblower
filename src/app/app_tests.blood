@@ -1,0 +1,339 @@
+/// The app without a window: real clicks and keys through the real view, on folders these tests
+/// made. The only bin is a folder next to them.
+namespace leafblower.app
+
+/// `home` with a few files, scanned, in an app of 1200 by 800 points.
+fn test_app(home: str) -> App needs { std.sys.Fs, leafblower.disk.Sys, std.tasks.Tasks } fails { std.sys.IoError } {
+    leafblower.disk.test_file(home, "big/one.mov", 900_000)?
+    leafblower.disk.test_file(home, "big/deep/two.zip", 500_000)?
+    leafblower.disk.test_file(home, "web/package.json", 100)?
+    leafblower.disk.test_file(home, "web/node_modules/lib.js", 300_000)?
+    leafblower.disk.test_file(home, "notes.txt", 200_000)?
+    let a = App { home: home.clone(), w: 1200.0, h: 800.0, now_ns: 1 }
+    a.begin_scan(home)
+    a.end_scan(.Ok(leafblower.scan.test_scan(home, home)))
+    a
+}
+
+struct Test { scene: ui.Scene<Msg>, sh: ui.FakeShell, app: App }
+
+fn Test.new(move app: App) -> Test {
+    let t = Test { scene: ui.Scene.open<Msg>(1024, app.w, app.h), sh: ui.FakeShell {}, app: move app }
+    t.draw()
+    t
+}
+
+fn Test.draw(mut t: Test) {
+    t.scene.invalidate()
+    let _ = t.scene.step_with(t.app, mut t.sh, ui.OutlineText {}, draw)
+}
+
+fn Test.key(mut t: Test, key: ui.KeyIn, mods: ui.Mods = ui.Mods {}) {
+    t.scene.input_with(mut t.app, .Key { key, mods }, draw, on)
+    t.draw()
+}
+
+fn Test.click(mut t: Test, x: f32, y: f32) {
+    t.scene.input_with(mut t.app, .Move { x, y }, draw, on)
+    t.scene.input_with(mut t.app, .Down { x, y }, draw, on)
+    t.scene.input_with(mut t.app, .Up { x, y }, draw, on)
+    t.draw()
+}
+
+fn id_of(a: App, rel: str) -> u32 { leafblower.scan.test_find(a.tree, rel) }
+
+test "clicking the map selects, and keys walk the list and the folders" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = Test.new(test_app(leafblower.disk.test_root(tmp)?)?)
+        let notes = id_of(t.app, "notes.txt")
+        let m = t.app.map()
+        for tile in t.app.tiles.clone() {
+            if tile.id == notes { t.click(m.x + tile.rect.x + tile.rect.w / 2.0, m.y + tile.rect.y + tile.rect.h / 2.0) }
+        }
+        assert t.app.selection.len() == 1 && t.app.selection[0] == notes
+        t.key(.Escape)
+        assert t.app.selection.is_empty()
+        t.key(.Down)
+        assert t.app.selection[0] == id_of(t.app, "big")
+        t.key(.Enter)
+        assert t.app.at == id_of(t.app, "big") && t.app.selection.is_empty()
+        t.key(.Left)
+        assert t.app.at == 0
+        t.app.update(.Do(.Back))
+        assert t.app.at == id_of(t.app, "big")
+        t.app.update(.Do(.Back))
+        assert t.app.at == 0
+        t.app.update(.Do(.Forward))
+        assert t.app.at == id_of(t.app, "big")
+    }
+}
+
+test "the question answers to Escape and Enter, and only lists what may go" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        let app = test_app(home)?
+        let t = Test.new(move app)
+        for stage in 0..3u64 {
+            t.app.wants.clear()
+            t.app.selection = [id_of(t.app, "big")]
+            t.app.update(.Do(.Trash))
+            t.draw()
+            assert t.app.wants.len() == 1 && t.app.wants[0] is .Judge
+            // Enter does nothing before there is something to agree to.
+            t.key(.Enter)
+            assert t.app.wants.len() == 1
+            if stage == 0 {
+                t.key(.Escape)
+                assert t.app.dialog is .None
+                // Checking a big folder takes a while, and nobody waits for it any more.
+                assert t.app.wants.len() == 2 && t.app.wants[1] is .Stop
+                // An answer that comes too late opens nothing.
+                t.app.ask([])
+                assert t.app.dialog is .None
+                continue
+            }
+            t.app.ask([leafblower.trash.judge(leafblower.trash.item(t.app.tree, id_of(t.app, "big")), home, Atomic.new(false))])
+            t.draw()
+            t.key(if stage == 1 { .Escape } else { .Enter })
+            let wants_trash = t.app.wants.len() == 2 && t.app.wants[1] is .Trash
+            assert wants_trash == (stage == 2)
+        }
+        assert t.app.dialog is .Some(_)
+    }
+}
+
+test "nothing but the question reacts while it is open" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = Test.new(test_app(leafblower.disk.test_root(tmp)?)?)
+        t.app.selection = [id_of(t.app, "big")]
+        t.app.update(.Do(.Trash))
+        t.draw()
+        t.click(t.app.map().x + 5.0, t.app.map().y + 5.0)
+        t.key(.Down)
+        t.app.update(.Do(.Rescan))
+        t.app.update(.Go(id_of(t.app, "web")))
+        assert t.app.at == 0 && t.app.selection.len() == 1 && t.app.wants.len() == 1
+        assert t.app.commands() == 0
+    }
+}
+
+test "moving and undoing change the numbers and the disk alike" {
+    provide { std.sys.Host, leafblower.disk.Sys, leafblower.trash.Files, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = leafblower.disk.test_root(tmp)?
+        let home = "$base/home"
+        std.sys.Fs.make_dir_all("$base/bin")?
+        let a = test_app(home)?
+        let before = a.tree.node(0).size
+        let big = id_of(a, "big")
+        let size = a.tree.node(big).size
+        a.go(big)
+        a.go(id_of(a, "big/deep"))
+        provide { leafblower.trash.Bin.Folder("$base/bin") } {
+            let .Moved { batch, failed } = trash(a.scan, [leafblower.trash.item(a.tree, big), leafblower.trash.item(a.tree, 0)], home) else { fail std.sys.IoError { path: "", kind: .NotFound } }
+            assert batch.items.len() == 1 && failed.len() == 1
+            a.moved(move batch, failed)
+        }
+        assert a.tree.node(0).size == before - size
+        // The folder on show is gone, so the map moves up to one that is there.
+        assert a.at == 0 && !a.rows.contains(big)
+        assert (try leafblower.disk.stat("$home/big")).is_err()
+        assert a.has_undo() && a.toast is .Some(_)
+
+        let batch = a.trashed.pop()?
+        let .Back { scan, ids, failed } = put_back(batch) else { fail std.sys.IoError { path: "", kind: .NotFound } }
+        a.put_back(scan, ids, failed)
+        assert a.tree.node(0).size == before && a.rows.contains(big) && !a.has_undo()
+        assert (try leafblower.disk.stat("$home/big/deep/two.zip")).is_ok()
+    }
+}
+
+test "search, filter and the rebuildable list agree with the tree" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let a = test_app(leafblower.disk.test_root(tmp)?)?
+        a.update(.Query("TWO"))
+        assert a.tab == .Found && a.found_total == 1 && a.rows[0] == id_of(a, "big/deep/two.zip")
+        a.update(.Cancel)
+        assert a.tab == .Contents && a.query == ""
+        a.update(.Pick(.Rebuildable))
+        assert a.rows.len() == 1 && a.rows[0] == id_of(a, "web/node_modules")
+        a.update(.Pick(.Largest))
+        a.update(.Filter(.Archive))
+        assert a.rows.len() == 1 && a.rows[0] == id_of(a, "big/deep/two.zip")
+        a.update(.Filter(.Archive))
+        assert a.rows.len() == 5
+        a.update(.RowDown { id: a.rows[0], right: false, clicks: 1, add: false, range: false })
+        a.update(.RowDown { id: a.rows[2], right: false, clicks: 1, add: false, range: true })
+        assert a.selection.len() == 3
+        a.update(.RowDown { id: a.rows[1], right: false, clicks: 1, add: true, range: false })
+        assert a.selection.len() == 2
+    }
+}
+
+test "every phase draws, at every size, in both looks" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let a = test_app(leafblower.disk.test_root(tmp)?)?
+        let t = Test.new(move a)
+        for is_dark in [true, false] {
+            t.app.is_dark = is_dark
+            let sizes: [(f32, f32); 4] = [(860.0, 520.0), (1200.0, 800.0), (3000.0, 1600.0), (300.0, 100.0)]
+            for size in sizes {
+                t.app.resize(size.0, size.1)
+                for phase in [Phase.Welcome, .Scanning, .Ready] {
+                    t.app.phase = phase
+                    t.draw()
+                }
+            }
+        }
+        t.app.go(id_of(t.app, "big"))
+        assert t.app.zoom is .Some(_)
+        for _i in 0..30u64 { let _ = t.app.tick(t.app.now_ns + 16_000_000); t.draw() }
+        assert t.app.zoom is .None
+    }
+}
+
+test "an answer from an earlier scan is not mistaken for this one" {
+    let a = App { now_ns: 1 }
+    a.begin_scan("/one")
+    let first = a.serial
+    a.begin_scan("/two")
+    assert a.serial != first && a.phase == .Scanning && a.root == "/two"
+    a.end_scan(.Err(.Unreadable(std.os.EPERM)))
+    assert a.phase == .Welcome && a.failure.contains("does not let")
+    a.begin_scan("/two")
+    a.end_scan(.Err(.Cancelled))
+    assert a.phase == .Welcome && a.failure == ""
+}
+
+test "a resize from inside AppKit's own loop redraws the whole window" {
+    provide { std.sys.Host, ui.WindowHost, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let app = test_app(leafblower.disk.test_root(tmp)?)?
+        let sh = ui.Window.open(app.w, app.h, "test", .Dark, ui.SurfaceMode.Headless {})
+        if !sh.is_open() { return }
+        let host = sh.host_handle()
+        let desk = Desk { sh: move sh, scene: ui.Scene.open<Msg>(1024, app.w, app.h), app: move app }
+        desk.frame(false)
+        let tiles = desk.app.tiles.len()
+        let id = std.hot.box_new<Desk>(move desk)
+        for step in 0..40i32 {
+            let ev = ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: (1200 - step * 8) * 16, b: (800 - step * 6) * 16, t_ns: std.perf.now_ns() }
+            assert live_cb(host, ev, id) == 1
+        }
+        assert live_cb(host, ui.engine.HostEvent { kind: ui.engine.EV_KEY, mods: 0, a: 0, b: 0, t_ns: 0 }, id) == 0
+        assert live_cb(host, ui.engine.HostEvent { kind: ui.engine.EV_RESIZE, mods: 0, a: 0, b: 0, t_ns: 0 }, 0) == 0
+        let after: Desk = std.hot.box_into_inner<Desk>(id)
+        assert after.app.w == 888.0 && after.app.h == 566.0
+        assert after.app.tiles.len() > 0 && tiles > 0
+        for t in after.app.tiles { assert t.rect.x + t.rect.w <= after.app.map().w + 0.1 }
+        after.sh.close()
+    }
+}
+
+test "undo works across scans, and never touches the wrong tree" {
+    provide { std.sys.Host, leafblower.disk.Sys, leafblower.trash.Files, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = leafblower.disk.test_root(tmp)?
+        let home = "$base/home"
+        std.sys.Fs.make_dir_all("$base/bin")?
+        let a = test_app(home)?
+        provide { leafblower.trash.Bin.Folder("$base/bin") } {
+            let .Moved { batch, failed } = trash(a.scan, [leafblower.trash.item(a.tree, id_of(a, "big"))], home) else { fail std.sys.IoError { path: "", kind: .NotFound } }
+            a.moved(move batch, failed)
+        }
+        a.begin_scan(home)
+        assert !a.has_undo()
+        a.end_scan(.Ok(leafblower.scan.test_scan(home, home)))
+        assert a.has_undo()
+        let size = a.tree.node(0).size
+        let batch = a.trashed.pop()?
+        // Ids from the first scan do not even have to exist in the second.
+        for t in batch.items { assert t.id.to_u64() >= 1 }
+        let .Back { scan, ids, failed } = put_back(batch) else { fail std.sys.IoError { path: "", kind: .NotFound } }
+        a.put_back(scan, [ids[0], 4_000_000], failed)
+        assert a.tree.node(0).size == size && a.selection.is_empty()
+        assert a.toast is .Some(t) && t.text.contains("Scan again")
+        assert (try leafblower.disk.stat("$home/big/one.mov")).is_ok()
+
+        // An answer about moved items that comes after the next scan has begun.
+        a.begin_scan(home)
+        a.moved(Batch { scan, items: [leafblower.trash.Trashed { id: 4_000_000, from: [], to: std.bytes.of_str("/x"), dev: 0, ino: 0, size: 7 }] }, [])
+        assert a.trashed.len() == 1
+        // Without a place in the Trash there is nothing to put back.
+        a.moved(Batch { scan, items: [leafblower.trash.Trashed { id: 4_000_000, from: [], to: [], dev: 0, ino: 0, size: 7 }] }, [])
+        assert a.trashed.len() == 1 && a.toast is .Some(u) && !u.can_undo
+    }
+}
+
+test "what is out of sight is not selected" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let a = test_app(leafblower.disk.test_root(tmp)?)?
+        a.selection = [id_of(a, "notes.txt"), id_of(a, "big/one.mov")]
+        a.go(id_of(a, "big"))
+        assert a.selection.len() == 1 && a.selection[0] == id_of(a, "big/one.mov")
+        a.go(0)
+        assert a.selection.len() == 1
+        a.go(id_of(a, "web"))
+        assert a.selection.is_empty()
+    }
+}
+
+test "a check that was cancelled gives no answer, the next one does" {
+    provide { std.sys.Host, leafblower.disk.Sys, leafblower.trash.Files, leafblower.mac.Shared, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let base = leafblower.disk.test_root(tmp)?
+        let home = "$base/home"
+        std.sys.Fs.make_dir_all("$base/bin")?
+        let a = test_app(home)?
+        let asks = std.sync.Channel.unbounded<Ask>()
+        defer std.sync.Channel.release(move asks)
+        let tells = std.sync.Channel.unbounded<Tell>()
+        defer std.sync.Channel.release(move tells)
+        let totals = Mutex.new(leafblower.scan.Totals {})
+        defer { let _ = Mutex.into_inner(move totals) }
+        for serial in [1u64, 2] {
+            let _ = asks.send(.Judge { serial, items: [leafblower.trash.item(a.tree, id_of(a, "big")), leafblower.trash.item(a.tree, id_of(a, "web"))] })
+        }
+        let _ = asks.send(.Quit)
+        provide { leafblower.trash.Bin.Folder("$base/bin") } {
+            work_until_quit(asks, tells, Atomic.new(2), Atomic.new(true), totals, home, 0)
+        }
+        let first = tells.try_recv().ok()
+        assert first is .Some(.Judged { serial, verdicts }) && serial == 2 && verdicts.len() == 2 && !verdicts[0].is_synced
+        assert tells.try_recv().ok() is .None
+    }
+}
+
+test "long names stay on one line" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        let name = "a name with many words that no list and no button has the room for, not even close.mov"
+        leafblower.disk.test_file(home, name, 2_000_000)?
+        let t = Test.new(test_app(home)?)
+        t.app.resize(1000.0, 540.0)
+        let id = id_of(t.app, name)
+        t.app.selection = [id]
+        t.draw()
+        let row = ui.key("root").child("body").child("details").child("panel").child("list-0-0").child("row").index(id.to_u64())
+        let title = t.scene.rect_of(row.child("text").child("name"))
+        assert title is .Some(r) && r.h < 20.0
+    }
+}

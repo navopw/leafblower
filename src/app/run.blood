@@ -1,0 +1,309 @@
+/// The window and its event loop.
+namespace leafblower.app
+
+const PROGRESS_NS: u64 = 66_000_000
+const EVENTS: u64 = 64
+
+/// Everything on the main thread. It moves into a box while AppKit has control, so that dragging
+/// the window's edge can redraw it from inside that drag.
+struct Desk {
+    sh: ui.Window
+    scene: ui.Scene<Msg>
+    app: App
+}
+
+pub struct Start {
+    pub home: str
+    /// Scan this right away.
+    pub root: Option<str> = .None
+    pub is_sandbox: bool = false
+}
+
+pub extern service Callback {
+    @c_symbol("leafblower_live_cb")
+    fn live() -> std.ffi.CFn<ui.LiveEventCAbi>
+}
+
+/// Runs inside AppKit's own loop while the window is being resized.
+@c_fn("leafblower_live_cb")
+pub fn live_cb(host: u64, ev: ui.engine.HostEvent, desk_id: u64) -> u64 needs { ui.WindowHost } {
+    if desk_id == 0 || host == 0 || (ev.kind != ui.engine.EV_RESIZE && ev.kind != ui.engine.EV_TICK) { return 0 }
+    let d: Desk = std.hot.box_take<Desk>(desk_id)
+    let _ = d.route(ev)
+    if d.app.tick(std.perf.now_ns()) { d.scene.invalidate() }
+    d.frame(false)
+    std.hot.box_put<Desk>(desk_id, move d)
+    1
+}
+
+fn on(mut a: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    a.update(move msg)
+    if a.wants_search() is .Some(focus) { cmds.focus(if focus { search_field() } else { ui.Id.none() }) }
+    move cmds
+}
+
+/// Takes the wishes about the search field off the list; they are for the scene, not for the system.
+priv fn App.wants_search(mut a: App) -> Option<bool> {
+    let out: Option<bool> = .None
+    for w in a.wants {
+        if w is .FocusSearch { out = .Some(true) }
+        if w is .LeaveSearch { out = .Some(false) }
+    }
+    if out is .Some(_) { a.wants.retain { w => !(w is .FocusSearch | .LeaveSearch) } }
+    out
+}
+
+fn Desk.route(mut d: Desk, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHost } {
+    if ev.kind == ui.engine.EV_RESIZE {
+        d.app.resize(ev.a.to_f32() / 16.0, ev.b.to_f32() / 16.0)
+        d.scene.invalidate()
+    }
+    ui.engine.route_event_step_with(mut d.sh, ev, mut d.scene, mut d.app, draw, on)
+}
+
+/// Sends a message as if a control had.
+fn Desk.send(mut d: Desk, move msg: Msg) {
+    let sink = ui.dispatch_prepare(mut d.scene)
+    let sink2 = on(mut d.app, move msg, move sink)
+    ui.dispatch_commit(mut d.scene, move sink2)
+    d.scene.invalidate()
+}
+
+/// Tells the input method where the caret is, which `ui`'s own loop does before it polls.
+fn sync_ime(mut sh: ui.Window) needs { ui.WindowHost } {
+    if sh.core.cancel_ime && sh.set_ime_cursor(ui.ImeCursor.inactive()) {
+        sh.core.cancel_ime = false
+        sh.core.ime_dirty = sh.core.ime_cursor.active != 0
+    }
+    if sh.core.ime_dirty && sh.set_ime_cursor(sh.core.ime_cursor) { sh.core.ime_dirty = false }
+}
+
+fn Desk.frame(mut d: Desk, is_moving: bool) needs { ui.WindowHost } {
+    let kind = d.scene.step_host_with(d.app, mut d.sh, draw)
+    let active = is_moving || d.scene.wants_frame()
+    if !(kind is ui.engine.FrameKind.Idle) || d.sh.has_pending_submit() { let _ = d.sh.present(mut d.scene, kind, active) }
+}
+
+pub fn App.resize(mut a: App, w: f32, h: f32) {
+    if w <= 0.0 || h <= 0.0 || (w == a.w && h == a.h) { return }
+    a.w = w
+    a.h = h
+    a.zoom = .None
+    a.relayout()
+}
+
+/// Opens the window and runs until it closes. The exit status.
+pub fn open(start: Start) -> u8
+    needs { ui.WindowHost, Callback, leafblower.mac.Native, leafblower.mac.Shared, leafblower.disk.Sys, leafblower.trash.Bin, leafblower.trash.Files, std.tasks.Tasks, std.sys.Clock, std.sys.Fs }
+{
+    let app = App { home: start.home.clone(), now_ns: std.perf.now_ns(), wall_ns: std.sys.Clock.wall().ns }
+    app.is_dark = leafblower.mac.is_dark()
+    let sh = ui.Window.open(app.w, app.h, "Leafblower", if app.is_dark { .Dark } else { .Light }, ui.SurfaceMode.Standard {
+        start_hidden: true, unified_toolbar: true, min_w_pt: 1000.0, min_h_pt: 540.0
+    })
+    if !sh.is_open() { return 2 }
+    let host = sh.host_handle()
+    leafblower.mac.install(host)
+    app.is_glass = wants_glass(sh)
+    dress(mut sh, app)
+    app.is_calm = leafblower.mac.reduces_motion()
+    app.has_full_access = start.is_sandbox || leafblower.mac.has_full_access()
+    app.places = places(start.home)
+    app.capacity = leafblower.mac.capacity(start.home)
+    let scene = ui.Scene.open<Msg>(1024, app.w, app.h)
+    if app.is_calm { scene.prefer(.Reduced) }
+    let desk = Desk { sh: move sh, scene: move scene, app: move app }
+    if start.root is .Some(root) { desk.app.wants.push(.Scan(root.clone())) }
+
+    let asks = std.sync.Channel.unbounded<Ask>()
+    defer std.sync.Channel.release(move asks)
+    let tells = std.sync.Channel.unbounded<Tell>()
+    defer std.sync.Channel.release(move tells)
+    let totals = Mutex.new(leafblower.scan.Totals {})
+    defer { let _ = Mutex.into_inner(move totals) }
+    let wanted: Atomic<u64> = Atomic.new(0)
+    let stop: Atomic<bool> = Atomic.new(false)
+    let home = start.home.clone()
+    scope {
+        let worker = fork { work_until_quit(asks, tells, wanted, stop, totals, home, host) }
+        let _ = desk.sh.set_visible(true)
+        run_loop(move desk, asks, tells, wanted, stop, totals)
+        wanted.store(0, .SeqCst)
+        stop.store(true, .SeqCst)
+        let _ = asks.send(.Quit)
+        std.tasks.Task.join_ok(move worker)
+    }
+    0
+}
+
+fn wants_glass(sh: ui.Window) -> bool needs { leafblower.mac.Native } { sh.has_cap(ui.CAP_GLASS) && !leafblower.mac.reduces_transparency() }
+
+/// Gives the window the look of the app: light or dark, and glass behind it or not.
+fn dress(mut sh: ui.Window, a: App) needs { ui.WindowHost, leafblower.mac.Native } {
+    let _ = sh.set_theme(if a.is_dark { .Dark } else { .Light })
+    let knobs = if a.is_glass { ui.GlassKnobs { appearance: if a.is_dark { .Dark } else { .Light }, ..ui.GlassKnobs.glass(.Regular, 0.0) } } else { ui.GlassKnobs.off() }
+    let _ = sh.set_glass(knobs)
+    leafblower.mac.see_through(a.is_glass)
+}
+
+fn run_loop(
+    move first: Desk, asks: std.sync.Channel<Ask>, tells: std.sync.Channel<Tell>, wanted: std.sync.Atomic<u64>
+    stop: std.sync.Atomic<bool>, totals: std.sync.Mutex<leafblower.scan.Totals>
+) needs { ui.WindowHost, leafblower.mac.Native, leafblower.disk.Sys, Callback, std.sys.Clock, std.sys.Fs } {
+    let host = first.sh.host_handle()
+    let slot = std.hot.box_new<Desk>(move first)
+    let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let progress_ns: u64 = 0
+    let menu: u32 = 0
+    let is_open = true
+    while is_open {
+        let d: Desk = std.hot.box_take<Desk>(slot)
+        let now = std.perf.now_ns()
+        let is_moving = d.app.tick(now)
+        if is_moving { d.scene.invalidate() }
+        while tells.try_recv().ok() is .Some(t) {
+            d.hear(move t)
+        }
+        if d.app.phase == .Scanning && now - progress_ns >= PROGRESS_NS {
+            progress_ns = now
+            d.app.show_progress(leafblower.scan.read(totals))
+            d.scene.invalidate()
+        }
+        d.fulfil(asks, wanted, stop)
+        let commands = d.app.commands()
+        if commands != menu { menu = commands; leafblower.mac.enable(commands) }
+        d.frame(is_moving)
+
+        let wait: u64 = if !d.app.wants.is_empty() { 0 } else if is_moving || d.scene.wants_frame_now() { 16 }
+            else if d.app.phase == .Scanning { 40 } else if !(d.app.toast is .None) { 500 } else { 2000 }
+        sync_ime(mut d.sh)
+        std.hot.box_put<Desk>(slot, move d)
+        let n = {
+            let into: [ui.engine.HostEvent] = std.buf.slice_mut<ui.engine.HostEvent>(mut ev, 0, EVENTS)
+            ui.poll_live(host, wait, mut into, Callback.live(), slot)
+        }
+        let after: Desk = std.hot.box_take<Desk>(slot)
+        for i in 0..n {
+            let e = ev.get(i)
+            if e.kind == ui.engine.EV_MENU {
+                after.menu(leafblower.mac.command(e.mods))
+            } else if !after.route(e) {
+                is_open = false
+                break
+            }
+        }
+        std.hot.box_put<Desk>(slot, move after)
+    }
+    let last: Desk = std.hot.box_into_inner<Desk>(slot)
+    last.sh.close()
+}
+
+fn Desk.menu(mut d: Desk, c: leafblower.mac.Command) needs { ui.WindowHost, leafblower.mac.Native, leafblower.disk.Sys } {
+    match c {
+        .None => {}
+        .System => {
+            d.app.places = places(d.app.home)
+            d.app.is_dark = leafblower.mac.is_dark()
+            d.app.is_glass = wants_glass(d.sh)
+            dress(mut d.sh, d.app)
+            d.scene.invalidate()
+        }
+        .Dropped => if leafblower.mac.dropped() is .Some(path) { if d.app.dialog is .None { d.app.wants.push(.Scan(path)) } }
+        _ => d.send(.Do(c))
+    }
+}
+
+/// An answer from the worker.
+fn Desk.hear(mut d: Desk, move t: Tell) needs { leafblower.mac.Native } {
+    match move t {
+        .Scanned { serial, tree, failure } => if serial == d.app.serial && d.app.phase == .Scanning {
+            d.app.end_scan(match move tree { .Some(x) => Result<leafblower.tree.Tree, leafblower.scan.Failure>.Ok(move x), .None => .Err(failure) })
+            d.app.capacity = leafblower.mac.capacity(d.app.root)
+        }
+        .Judged { serial, verdicts } => if serial == d.app.serial { d.app.ask(move verdicts) }
+        .Moved { batch, failed } => d.app.moved(move batch, failed)
+        .Back { scan, ids, failed } => d.app.put_back(scan, ids, failed)
+    }
+    d.scene.invalidate()
+}
+
+/// Does what the app asked for.
+fn Desk.fulfil(mut d: Desk, asks: std.sync.Channel<Ask>, wanted: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) needs { ui.WindowHost, leafblower.mac.Native, std.sys.Clock, std.sys.Fs } {
+    let wants = std.mem.take(mut d.app.wants)
+    if wants.is_empty() { return }
+    d.scene.invalidate()
+    for w in move wants {
+        match move w {
+            .Scan(given) => {
+                // Without links, so paths in the tree are the real ones.
+                let root = (try std.sys.Fs.resolve(given)).ok() ?? given
+                d.app.wall_ns = std.sys.Clock.wall().ns
+                d.app.begin_scan(root)
+                // In this order: a scan that is still running stops, and the new one is wanted.
+                wanted.store(d.app.serial, .SeqCst)
+                stop.store(true, .SeqCst)
+                let _ = d.sh.set_title("Leafblower: ${leafblower.scan.base_name(root)}")
+                let _ = asks.send(.Scan { serial: d.app.serial, root })
+            }
+            .Stop => {
+                wanted.store(0, .SeqCst)
+                stop.store(true, .SeqCst)
+            }
+            .PickFolder => if leafblower.mac.pick_folder() is .Some(path) { d.app.wants.push(.Scan(path)) }
+            .Judge => {
+                let items: Vec<leafblower.trash.Item> = []
+                for id in d.app.targets() { items.push(leafblower.trash.item(d.app.tree, id)) }
+                wanted.store(d.app.serial, .SeqCst)
+                let _ = asks.send(.Judge { serial: d.app.serial, items: move items })
+            }
+            .Trash => {
+                // Exactly what the question listed, minus what was refused there.
+                let items: Vec<leafblower.trash.Item> = []
+                if d.app.dialog is .Some(q) { for v in q.verdicts { if v.refused is .None { items.push(v.item.clone()) } } }
+                let _ = asks.send(.Trash { scan: d.app.scan, items: move items })
+            }
+            .PutBack => if (try d.app.trashed.pop()).ok() is .Some(batch) { let _ = asks.send(.PutBack(batch)) }
+            .Menu => {
+                let ids = d.app.targets()
+                if ids.is_empty() { continue }
+                let c = leafblower.mac.item_menu(d.app.tree.node(ids[0]).is_dir(), ids.len())
+                if c != .None { d.send(.Do(c)) }
+            }
+            .QuickLook(toggle) => leafblower.mac.quick_look(d.app.paths(), toggle)
+            .Reveal => leafblower.mac.reveal(d.app.paths())
+            .CopyPaths => {
+                let text: str = ""
+                for p in d.app.paths() {
+                    if !text.is_empty() { text.push("\n") }
+                    text.push(std.text.from_utf8_lossy(p))
+                }
+                let _ = d.sh.clipboard_write(text)
+            }
+            .PrivacySettings => leafblower.mac.open_privacy_settings()
+            // `on` has seen to these.
+            .FocusSearch | .LeaveSearch => {}
+        }
+    }
+}
+
+priv fn App.paths(a: App) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    for id in a.targets() { out.push(a.tree.path(id)) }
+    out
+}
+
+pub fn places(home: str) -> Vec<Place> needs { leafblower.mac.Native, leafblower.disk.Sys } {
+    let out: Vec<Place> = [Place { name: "Home", path: home.clone(), symbol: "house.fill" }]
+    let known: [(str, str); 6] = [
+        ("Desktop", "menubar.dock.rectangle"), ("Documents", "doc.fill"), ("Downloads", "arrow.down.circle.fill")
+        ("Projects", "hammer.fill"), ("Developer", "hammer.fill"), ("Library", "building.columns.fill")
+    ]
+    for k in known {
+        let path = "$home/${k.0}"
+        if (try leafblower.disk.stat(path)).is_ok() { out.push(Place { name: k.0.clone(), path, symbol: k.1.clone() }) }
+    }
+    out.push(Place { name: "Applications", path: "/Applications", symbol: "square.grid.2x2.fill" })
+    out.push(Place { name: "Macintosh HD", path: "/", symbol: "internaldrive.fill" })
+    for path in leafblower.mac.volumes() { out.push(Place { name: leafblower.scan.base_name(path), path: path.clone(), symbol: "externaldrive.fill" }) }
+    out
+}

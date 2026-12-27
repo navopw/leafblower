@@ -1,0 +1,59 @@
+/// Numbers and dates the way macOS writes them.
+namespace leafblower.format
+
+/// `4.21 GB`: decimal units with about three digits, like the Finder.
+pub fn size(bytes: u64) -> str {
+    if bytes < 1000 { return if bytes == 1 { "1 byte" } else { "$bytes bytes" } }
+    let unit: u64 = 0
+    let scale: u64 = 1000
+    // 999.5 of a unit already reads as 1.00 of the next.
+    while unit < 4 && bytes >= scale * 1000 - scale / 2 {
+        unit += 1
+        scale *= 1000
+    }
+    let name = if unit == 0 { "KB" } else if unit == 1 { "MB" } else if unit == 2 { "GB" } else if unit == 3 { "TB" } else { "PB" }
+    let whole = bytes / scale
+    if unit == 0 || whole >= 100 { return "${whole + (if bytes % scale >= scale / 2 { 1 } else { 0 })} $name" }
+    if whole >= 10 || unit == 1 {
+        let tenths = (bytes + scale / 20) / (scale / 10)
+        return "${tenths / 10}.${tenths % 10} $name"
+    }
+    let cents = (bytes + scale / 200) / (scale / 100)
+    let c = cents % 100
+    "${cents / 100}.${c / 10}${c % 10} $name"
+}
+
+/// `1,086,311`
+pub fn count(n: u64) -> str {
+    let digits = "$n"
+    let out: str = ""
+    for i in 0..digits.len() {
+        if i > 0 && (digits.len() - i) % 3 == 0 { out.push(",") }
+        let d: str = digits[i..i + 1]
+        out.push(d)
+    }
+    out
+}
+
+pub fn items(n: u64) -> str { if n == 1 { "1 item" } else { "${count(n)} items" } }
+
+/// `3 months ago`
+pub fn ago(then_ns: i64, now_ns: i64) -> str {
+    if then_ns <= 0 { return "" }
+    let days = (now_ns - then_ns) / 86_400_000_000_000
+    if days < 1 { return "today" }
+    if days < 2 { return "yesterday" }
+    if days < 60 { return "$days days ago" }
+    if days < 730 { return "${days / 30} months ago" }
+    "${days / 365} years ago"
+}
+
+/// `~/Projects/x` for what is in the home folder.
+pub fn tilde(path: str, home: str) -> str {
+    if path == home { return "~" }
+    if home.len() > 1 && path.starts_with("$home/") {
+        let tail: str = path[home.len()..]
+        return "~$tail"
+    }
+    path.clone()
+}
