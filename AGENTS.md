@@ -11,6 +11,10 @@ A Blood package. `blood guide list` has the language and library topics.
   provide `leafblower.mac.SystemTrash`.
 - `leafblower.trash.check` runs right before every move. Keep it that way, and add a test with every
   new rule.
+- The map comes first: nothing lies on top of it, and selecting something never moves it. Corners are round
+  only where macOS rounds them, which is the window and the groups in the toolbar. `PRODUCT.md` has the rest.
+- For work on the interface there is the `impeccable` skill in `.agents/skills/`. `.claude/skills/impeccable`
+  is a link to it, because Claude Code only looks there. Update it with `npx impeccable update`.
 - Command numbers are in `src/mac.blood` and `mac/leafblower_mac.m`. Change both.
 - A release is `./build.sh --dmg` and a GitHub release named like its tag, `v2.0.0`. The file has to be
   called `Leafblower.dmg`: the README links to `releases/latest/download/Leafblower.dmg`.
