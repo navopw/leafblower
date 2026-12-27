@@ -14,7 +14,7 @@
 
 [![Download for Mac](docs/badges/download-mac.svg)](https://github.com/navopw/leafblower/releases/latest/download/Leafblower.dmg)
 
-<img src="docs/leafblower.webp" width="920" alt="Leafblower in 15 seconds: scanning a home folder, zooming into Movies, finding rebuildable folders, moving one to the Trash and putting it back">
+<img src="docs/demo.webp" width="920" alt="Leafblower in 15 seconds: scanning a home folder, zooming into Movies, selecting everything that can be rebuilt, moving it to the Trash and putting it back">
 
 </div>
 
