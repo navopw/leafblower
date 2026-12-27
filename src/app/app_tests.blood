@@ -393,6 +393,18 @@ test "the leaf appears once and then the app rests" {
     assert !calm.tick(16_000_000)
 }
 
+test "the sidebar offers the folders macOS makes, if they are there, and nobody's own" {
+    provide { std.sys.Host, leafblower.disk.Sys, leafblower.mac.Native } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        for name in ["Movies", "Downloads", "Projects", "Developer"] { std.sys.Fs.make_dir_all("$home/$name")? }
+        let names: Vec<str> = []
+        for p in places(home) { if p.path.starts_with(home) { names.push(p.name.clone()) } }
+        assert names == ["Home", "Downloads", "Movies"]
+    }
+}
+
 test "a place that the scan covers is entered, any other is scanned" {
     provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("leafblower")?

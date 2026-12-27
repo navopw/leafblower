@@ -344,9 +344,10 @@ priv fn App.paths(a: App) -> Vec<Vec<u8>> {
 
 pub fn places(home: str) -> Vec<Place> needs { leafblower.mac.Native, leafblower.disk.Sys } {
     let out: Vec<Place> = [Place { name: "Home", path: home.clone(), symbol: "house" }]
-    let known: [(str, str); 6] = [
-        ("Desktop", "menubar.dock.rectangle"), ("Documents", "doc"), ("Downloads", "arrow.down.circle")
-        ("Projects", "hammer"), ("Developer", "hammer"), ("Library", "building.columns")
+    // The folders that macOS makes in every home, as long as they are still there.
+    let known: [(str, str); 7] = [
+        ("Desktop", "menubar.dock.rectangle"), ("Documents", "doc"), ("Downloads", "arrow.down.circle"), ("Movies", "film")
+        ("Music", "music.note"), ("Pictures", "photo"), ("Library", "building.columns")
     ]
     for k in known {
         let path = "$home/${k.0}"
