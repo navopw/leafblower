@@ -337,3 +337,13 @@ test "long names stay on one line" {
         assert title is .Some(r) && r.h < 20.0
     }
 }
+
+test "the leaf appears once and then the app rests" {
+    let a = App { now_ns: 1 }
+    let frames: u64 = 0
+    while a.tick(a.now_ns + 16_000_000) { frames += 1; assert frames < 100 }
+    assert a.leaf == 1.0 && frames > 20
+    assert !a.tick(a.now_ns + 16_000_000)
+    let calm = App { now_ns: 1, is_calm: true }
+    assert !calm.tick(16_000_000)
+}

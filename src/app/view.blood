@@ -167,7 +167,8 @@ fn gauge(a: App, l: Look, mut v: ui.View<Msg>) {
 
 fn welcome(a: App, l: Look, mut v: ui.View<Msg>) {
     v.col("welcome", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0 }) { v =>
-        symbol(mut v, "leaf", "wind", 72.0, 54.0, l.accent)
+        leaf(l, mut v, if a.is_calm { 1.0 } else { a.leaf })
+        v.spacer("s0", .Fill, .Fixed(8.0))
         v.text("title", "What fills your disk?", v.style(ui.Style { font: ui.Font.aligned(28.0, ui.FACE_BOLD, .Center), color: .Some(l.text) }))
         v.text("sub", "Pick a place on the left, or drop a folder here.", v.style(ui.Style { font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center), color: .Some(l.quiet) }))
         v.spacer("s1", .Fill, .Fixed(8.0))

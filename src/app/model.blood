@@ -100,6 +100,7 @@ pub const ZOOM_NS: u64 = 280_000_000
 pub const ROWS: u64 = 250
 const FOUND: u64 = 250
 const TOAST_NS: u64 = 9_000_000_000
+const LEAF_NS: u64 = 650_000_000
 
 pub struct App {
     pub home: str = ""
@@ -118,6 +119,8 @@ pub struct App {
     pub now_ns: u64 = 0
 
     pub phase: Phase = .Welcome
+    /// How much of the leaf on the first screen has appeared, from 0 to 1.
+    pub leaf: f32 = 0.0
     pub root: str = ""
     pub failure: str = ""
     pub tree: leafblower.tree.Tree = leafblower.tree.Tree {}
@@ -542,6 +545,7 @@ pub fn App.begin_scan(mut a: App, root: str) {
     a.scan_bytes = 0
     a.scan_near = ""
     a.scan_since_ns = a.now_ns
+    a.leaf = 0.0
     a.forget()
 }
 
@@ -667,13 +671,17 @@ priv fn App.settle(mut a: App) {
 pub fn App.tick(mut a: App, now_ns: u64) -> bool {
     let passed = if now_ns > a.now_ns { now_ns - a.now_ns } else { 0 }
     a.now_ns = now_ns
+    // A frame that took long still shows a step, not a jump.
+    let step = std.num.min(passed, 34_000_000).to_f32()
     let is_over = if a.toast is .Some(t) { now_ns > t.until_ns } else { false }
     if is_over { a.toast = .None }
     if a.zoom is .Some(z) {
-        // A frame that took long still shows a step, not a jump.
-        let step = std.num.min(passed, 34_000_000).to_f32() / ZOOM_NS.to_f32()
-        let t = z.t + step
+        let t = z.t + step / ZOOM_NS.to_f32()
         if t >= 1.0 { a.zoom = .None } else { a.set_zoom(t) }
+        return true
+    }
+    if a.phase == .Welcome && a.leaf < 1.0 && !a.is_calm {
+        a.leaf = std.num.min(a.leaf + step / LEAF_NS.to_f32(), 1.0)
         return true
     }
     is_over

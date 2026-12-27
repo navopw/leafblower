@@ -1,0 +1,83 @@
+/// The leaf from the app's icon, drawn pixel by pixel.
+namespace leafblower.app
+
+/// Shades from dark to bright; a dot is empty. The same pixels as in `assets/Leafblower.icon`.
+const LEAF: [str; 34] = [
+    "........................23333332"
+    ".....................33333333322"
+    "...................3232333333212"
+    ".................332333333332221"
+    "...............32323233333001212"
+    ".............2323233333333022222"
+    "............23222323232330121212"
+    "...........23232323233330221212."
+    ".........2232223232323301212121."
+    "........22323232323333022121212."
+    ".......22222232323232012121112.."
+    ".......23222323232320021212121.."
+    "......222222222323200212121211.."
+    ".....222223232323200212121212..."
+    ".....212222222222001111111111..."
+    "....2222222232320021212121212..."
+    "....122222222223011111111111...."
+    "...2222222323230212121212121...."
+    "...212122222220111111111111....."
+    "...122222222300121112111211....."
+    "...21222222200111111111111......"
+    "...22222223001211111112111......"
+    "...2121222201101111111011......."
+    "...122222201111111111111........"
+    "....12121001011101110111........"
+    "....2222201111111111111........."
+    ".....21221010101010101.........."
+    "......222110111111101..........."
+    ".....22201010101010............."
+    "....222....01011................"
+    "...22..........................."
+    "..22............................"
+    "222............................."
+    "22.............................."
+]
+const LEAF_W: u64 = 32
+/// Points per pixel, whole so that edges are sharp on every display.
+const PIXEL: f32 = 4.0
+
+/// In which order the pixels of each 4 by 4 square appear: Bayer's matrix, as in ordered dithering.
+const ORDER: [u8; 16] = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5]
+
+fn leaf_shade(l: Look, shade: u8) -> ui.Color {
+    let rgb: u32 = match shade {
+        '0' => if l.is_dark { 0x0f5f41 } else { 0x0a4a32 }
+        '1' => if l.is_dark { 0x17a663 } else { 0x14804e }
+        '2' => if l.is_dark { 0x63f09f } else { 0x2fbf78 }
+        _ => if l.is_dark { 0xf4fff8 } else { 0x9df0c0 }
+    }
+    ui.Color.from_rgb(rgb, 1.0)
+}
+
+/// The leaf, as far as it has appeared: `t` goes from 0 to 1.
+fn leaf(l: Look, mut v: ui.View<Msg>, t: f32) {
+    v.stack("leaf", ui.Box { w: .Fixed(LEAF_W.to_f32() * PIXEL), h: .Fixed(LEAF.len().to_f32() * PIXEL) }) { v =>
+        if !v.is_probe {
+            for y in 0..LEAF.len() {
+                let from: u64 = 0
+                let last: u8 = '.'
+                // Neighbours of one shade become one rectangle.
+                for x in 0..LEAF_W + 1 {
+                    let shade: u8 = if x < LEAF_W && has_appeared(x, y, t) { LEAF[y].byte(x) } else { '.' }
+                    if shade == last { continue }
+                    if last != '.' {
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(from.to_f32() * PIXEL, y.to_f32() * PIXEL, (x - from).to_f32() * PIXEL, PIXEL), fill: leaf_shade(l, last), radius: 0.0
+                        })
+                    }
+                    from = x
+                    last = shade
+                }
+            }
+        }
+        v.spacer("fill", .Fill, .Fill)
+    }
+}
+
+priv fn has_appeared(x: u64, y: u64, t: f32) -> bool { t * 16.0 > ORDER[(y % 4) * 4 + x % 4].to_f32() }
