@@ -47,7 +47,7 @@ sh install.sh --version 0.0.25
 
 git clone https://github.com/navopw/leafblower && cd leafblower
 ./build.sh && open build/Leafblower.app
-./build.sh --dmg    # for Apple silicon and Intel, packed as a disk image
+./build.sh --dmg    # for Apple silicon and Intel, packed as a disk image (needs Python 3.11+)
 ```
 
 Your build is signed ad hoc, so macOS forgets granted permissions each time. Set `CODESIGN_IDENTITY` to a
@@ -97,7 +97,7 @@ Files in the Trash are gone once you empty it, so look before you do. There is n
 
 - `getattrlistbulk` returns names, sizes and dates of a whole batch of files in one system call.
 - Folders are opened by inode, so the kernel has no long paths to look up.
-- Eight workers fill arrays of their own and only meet at a few counters.
+- Up to eight workers fill arrays of their own and only meet at a few counters.
 - The result is one flat array, parents before children, so adding up sizes is a single loop.
 - The map is drawn on the GPU. When nothing moves, the app uses no CPU.
 
