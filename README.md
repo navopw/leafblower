@@ -12,7 +12,7 @@
 [![Written in Blood](docs/badges/blood.svg)](https://github.com/anomalyco/blood)
 [![MIT](docs/badges/license.svg)](LICENSE)
 
-[![Download for Mac](docs/badges/download.svg)](https://github.com/navopw/leafblower/releases/latest/download/Leafblower.dmg)
+[![Download for Mac](docs/badges/download-mac.svg)](https://github.com/navopw/leafblower/releases/latest/download/Leafblower.dmg)
 
 <img src="docs/demo.webp" width="920" alt="Scanning a home folder, zooming into Movies, finding rebuildable folders, moving one to the Trash and putting it back">
 
