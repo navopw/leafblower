@@ -18,6 +18,10 @@ pub extern service Native {
     priv fn volumes(mut out: [u8]) -> i64 = "lb_volumes"
     priv fn has_full_access() -> i32 = "lb_has_full_access"
     priv fn open_privacy_settings() = "lb_open_privacy_settings"
+    priv fn clear_tips() = "lb_clear_tips"
+    priv fn tip(x: f64, y: f64, w: f64, h: f64, @ptr text: [u8]) = "lb_tip"
+    priv fn setting(which: i32, fallback: i32) -> i32 = "lb_setting"
+    priv fn set_setting(which: i32, value: i32) = "lb_set_setting"
 }
 
 /// Safe from any thread.
@@ -34,12 +38,12 @@ pub enum Command {
     Inspector, ZoomIn, ZoomOut, Dropped
     /// Light or dark, accessibility settings, or the mounted volumes changed.
     System
-    Clear
+    Clear, Sidebar
 }
 
-const COMMANDS: [Command; 19] = [
+const COMMANDS: [Command; 20] = [
     .None, .Open, .Rescan, .Trash, .QuickLook, .Reveal, .CopyPath, .Back, .Forward, .Up, .Enter, .Home, .Find
-    .Inspector, .ZoomIn, .ZoomOut, .Dropped, .System, .Clear
+    .Inspector, .ZoomIn, .ZoomOut, .Dropped, .System, .Clear, .Sidebar
 ]
 
 pub fn command(n: u32) -> Command { if n.to_u64() < COMMANDS.len() { COMMANDS[n.to_u64()] } else { .None } }
@@ -61,6 +65,24 @@ pub fn see_through(on: bool) needs { Native } { Native.see_through(if on { 1 } e
 pub fn reduces_transparency() -> bool needs { Native } { Native.reduces_transparency() != 0 }
 pub fn has_full_access() -> bool needs { Native } { Native.has_full_access() != 0 }
 pub fn open_privacy_settings() needs { Native } { Native.open_privacy_settings() }
+
+pub fn clear_tips() needs { Native } { Native.clear_tips() }
+
+/// Lets macOS show `text` when the pointer rests on this part of the window.
+pub fn tip(x: f32, y: f32, w: f32, h: f32, text: str) needs { Native } {
+    let z = std.bytes.of_str(text)
+    z.push(0)
+    Native.tip(x.to_f64(), y.to_f64(), w.to_f64(), h.to_f64(), z)
+}
+
+/// What the app remembers between launches. Same order as in `mac/leafblower_mac.m`.
+@derive(Copy, Eq, Show)
+pub enum Setting { ShowsPlaces, ShowsList, ListWidth }
+
+priv fn Setting.index(s: Setting) -> i32 { match s { .ShowsPlaces => 0, .ShowsList => 1, .ListWidth => 2 } }
+
+pub fn setting(s: Setting, fallback: i32) -> i32 needs { Native } { Native.setting(s.index(), fallback) }
+pub fn set_setting(s: Setting, value: i32) needs { Native } { Native.set_setting(s.index(), value) }
 
 /// Shows the menu for the item under the pointer; returns what was chosen.
 pub fn item_menu(is_folder: bool, count: u64) -> Command needs { Native } {

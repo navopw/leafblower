@@ -53,17 +53,11 @@ pub fn paint_map(a: App, l: Look, mut v: ui.View<Msg>) {
 
 fn to_ui(r: leafblower.layout.Rect) -> ui.Rect { ui.Rect.new(r.x, r.y, r.w, r.h) }
 
-fn corner(r: leafblower.layout.Rect, most: f32) -> f32 {
-    let short = if r.w < r.h { r.w } else { r.h }
-    if short > most * 4.0 { most } else { short / 4.0 }
-}
-
 /// Deeper folders step up from the background, so nesting reads without lines. Opaque, because
 /// see-through layers would add up to near white after a few levels.
 fn group_fill(l: Look, depth: u32) -> ui.Color {
     let step = std.num.min(depth, 7).to_f32()
-    if l.is_dark { ui.Color.over_srgb(l.bg, ui.Color.from_rgb(0xdfe8f0, 1.0), 0.085 + 0.032 * step) }
-        else { ui.Color.over_srgb(l.bg, ui.Color.from_rgb(0x1b2a38, 1.0), 0.05 + 0.028 * step) }
+    if l.is_dark { ui.Color.over_srgb(l.bg, rgb(0xdfe8f0), 0.09 + 0.022 * step) } else { ui.Color.over_srgb(l.bg, rgb(0x1b2a38), 0.07 + 0.022 * step) }
 }
 
 fn paint_tiles(a: App, l: Look, tiles: Vec<leafblower.layout.Tile>, dim: Vec<bool>, layer: Layer, mut v: ui.View<Msg>) {
@@ -75,72 +69,86 @@ fn paint_tiles(a: App, l: Look, tiles: Vec<leafblower.layout.Tile>, dim: Vec<boo
         let is_dim = i < dim.len() && dim[i]
         let fill = match tile.shape {
             .Group => group_fill(l, tile.depth)
-            .Rest(_) => ui.Color.from_rgb(if l.is_dark { 0xffffff } else { 0x000000 }, 0.05)
+            .Rest(_) => if l.is_dark { white(0.035) } else { black(0.05) }
             .Leaf => {
                 let k = l.kind(a.tree.node(tile.id).kind())
                 // Neighbours of one kind differ a little, so their edges stay visible.
-                let lift = ((tile.id * 7) % 5).to_f32() * 0.022
-                ui.Color.over_srgb(k, ui.Color.from_rgb(0xffffff, 1.0), lift)
+                // Darker only, or white text on them would be harder to read.
+                ui.Color.over_srgb(k, black(1.0), ((tile.id * 7) % 5).to_f32() * 0.03)
             }
         }
         let strength = if is_dim && !(tile.shape is .Group) { 0.16 } else { 1.0 }
-        let _ = v.paint_rect(ui.PaintRect { at: to_ui(r), fill: fill.scale_alpha(layer.alpha * strength), radius: corner(r, if tile.shape is .Group { 11.0 } else { 8.0 }) })
+        let _ = v.paint_rect(ui.PaintRect { at: to_ui(r), fill: fill.scale_alpha(layer.alpha * strength) })
     }
     if !layer.has_text { return }
-    let white = ui.Color.from_rgb(0xffffff, 1.0)
     for i in 0..tiles.len() {
         let tile = tiles[i]
         let r = layer.shift.apply(tile.rect)
-        if r.w < 38.0 || r.h < 17.0 { continue }
+        if r.w < 44.0 || r.h < 17.0 { continue }
+        // What a filter leaves out keeps its name, quietly, and nothing else.
         let is_dim = i < dim.len() && dim[i]
-        let fade = if is_dim { 0.35 } else { 1.0 }
         match tile.shape {
             .Group => {
-                let size = leafblower.format.size(a.tree.node(tile.id).size)
-                let room = r.w - 14.0
-                let size_w: f32 = if room > 130.0 { 66.0 } else { 0.0 }
-                let _ = v.paint_text(a.tree.name(tile.id), ui.PaintText {
-                    at: ui.Rect.new(r.x + 7.0, r.y + 2.0, room - size_w, 16.0), color: l.text.scale_alpha(fade), font: font(11.0, ui.FACE_SEMIBOLD)
-                })
+                let room = r.w - 12.0
+                let size_w: f32 = if room > 130.0 && !is_dim { 62.0 } else { 0.0 }
+                let _ = v.paint_text(a.tree.name(tile.id), ui.PaintText { at: ui.Rect.new(r.x + 6.0, r.y + 1.5, room - size_w, 16.0), color: if is_dim { l.quiet } else { l.text }, font: font(11.0, if is_dim { ui.FACE_REGULAR } else { ui.FACE_SEMIBOLD }) })
                 if size_w > 0.0 {
-                    let _ = v.paint_text(size, ui.PaintText {
-                        at: ui.Rect.new(r.x + 7.0 + room - size_w, r.y + 2.5, size_w, 15.0), color: l.quiet.scale_alpha(fade)
-                        font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Right)
+                    let _ = v.paint_text(leafblower.format.size(a.tree.node(tile.id).size), ui.PaintText {
+                        at: ui.Rect.new(r.x + 6.0 + room - size_w, r.y + 2.0, size_w, 15.0), color: l.quiet, font: ui.Font.aligned(10.5, ui.FACE_REGULAR, .Right)
                     })
                 }
             }
             .Leaf => {
-                let n = a.tree.node(tile.id)
-                let _ = v.paint_text(a.tree.name(tile.id), ui.PaintText {
-                    at: ui.Rect.new(r.x + 6.0, r.y + 4.0, r.w - 12.0, 15.0), color: white.scale_alpha(0.96 * fade), font: font(11.0, ui.FACE_MEDIUM)
-                })
-                if r.h >= 36.0 {
-                    let _ = v.paint_text(leafblower.format.size(n.size), ui.PaintText {
-                        at: ui.Rect.new(r.x + 6.0, r.y + 18.5, r.w - 12.0, 14.0), color: white.scale_alpha(0.74 * fade), font: font(10.5, ui.FACE_REGULAR)
+                // What takes the most space also reads first.
+                let is_big = r.w >= 170.0 && r.h >= 110.0
+                let (size, high, pad): (f32, f32, f32) = if is_big { (13.0, 18.0, 9.0) } else { (11.0, 15.0, 6.0) }
+                let _ = v.paint_text(a.tree.name(tile.id), ui.PaintText { at: ui.Rect.new(r.x + pad, r.y + pad - 2.0, r.w - 2.0 * pad, high), color: if is_dim { l.quiet } else { white(1.0) }, font: font(size, if is_dim { ui.FACE_REGULAR } else { ui.FACE_MEDIUM }) })
+                // Half a number is worse than none.
+                if r.h >= 36.0 && r.w >= 62.0 && !is_dim {
+                    let _ = v.paint_text(leafblower.format.size(a.tree.node(tile.id).size), ui.PaintText {
+                        at: ui.Rect.new(r.x + pad, r.y + pad - 2.0 + high, r.w - 2.0 * pad, high), color: white(0.93), font: font(size - 0.5, ui.FACE_REGULAR)
                     })
                 }
             }
-            .Rest(n) => if r.w > 70.0 {
-                let _ = v.paint_text("${leafblower.format.count(n.to_u64())} smaller", ui.PaintText {
-                    at: ui.Rect.new(r.x + 6.0, r.y + 4.0, r.w - 12.0, 14.0), color: l.faint, font: font(10.5, ui.FACE_REGULAR)
-                })
+            .Rest(n) => {
+                let is_wide = r.w > 90.0
+                if !is_wide && r.h < 34.0 { continue }
+                let count = leafblower.format.count(n.to_u64())
+                let ink = font(10.5, ui.FACE_REGULAR)
+                let _ = v.paint_text(if is_wide { "$count smaller" } else { count }, ui.PaintText { at: ui.Rect.new(r.x + 6.0, r.y + 4.0, r.w - 12.0, 14.0), color: l.quiet, font: ink })
+                if !is_wide { let _ = v.paint_text("smaller", ui.PaintText { at: ui.Rect.new(r.x + 6.0, r.y + 17.0, r.w - 12.0, 14.0), color: l.quiet, font: ink }) }
             }
         }
     }
 }
 
-/// Outlines for what is selected and what is under the pointer.
+/// Outlines for what is selected and what is under the pointer. Only outlines: a tint would make a
+/// tile look like another kind.
 fn paint_marks(a: App, l: Look, mut v: ui.View<Msg>) {
-    let ring = if l.is_dark { ui.Color.from_rgb(0xffffff, 1.0) } else { ui.Color.from_rgb(0x111315, 1.0) }
+    let (ring, seam) = if l.is_dark { (white(1.0), black(0.55)) } else { (rgb(0x111315), white(0.75)) }
+    let hover: Option<u32> = if a.hover is .Some(id) { a.tile_near(id) } else { .None }
     for tile in a.tiles {
         if tile.shape is .Rest(_) { continue }
-        let is_hover = a.hover == .Some(tile.id)
         let is_picked = a.is_selected(tile.id)
-        if !is_hover && !is_picked { continue }
+        if !is_picked && hover != .Some(tile.id) { continue }
         let r = tile.rect
-        let _ = v.paint_rect(ui.PaintRect {
-            at: to_ui(r), fill: ring.with_alpha((if is_picked { 1.0 } else { 0.5 }) * (if l.is_dark { 0.055 } else { 0.16 })), radius: corner(r, if tile.shape is .Group { 11.0 } else { 8.0 })
-            border_w: if is_picked { 2.5 } else { 1.0 }, border_color: ring.with_alpha(if is_picked { 1.0 } else { 0.75 })
-        })
+        let clear = ui.Color.clear()
+        if is_picked {
+            // A thin seam inside keeps the outline visible on any colour.
+            let i = r.inset(2.0)
+            if i.w > 4.0 && i.h > 4.0 { let _ = v.paint_rect(ui.PaintRect { at: to_ui(i), fill: clear, border_w: 1.0, border_color: seam }) }
+        }
+        let _ = v.paint_rect(ui.PaintRect { at: to_ui(r), fill: clear, border_w: if is_picked { 2.0 } else { 1.0 }, border_color: ring.with_alpha(if is_picked { 1.0 } else { 0.8 }) })
     }
+}
+
+/// The tile of an item, or of the closest folder around it that has one: the list also knows things
+/// that are too small for the map.
+fn App.tile_near(a: App, id: u32) -> Option<u32> {
+    let at = id
+    while at != a.at && at != 0 {
+        for t in a.tiles { if t.id == at && !(t.shape is .Rest(_)) { return .Some(at) } }
+        at = a.tree.node(at).parent
+    }
+    .None
 }

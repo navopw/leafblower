@@ -151,3 +151,20 @@ test "folders behind the system volume's links are the real ones" {
         assert found > 0
     }
 }
+
+test "a path leads to its item, and to nothing outside the scan" {
+    let t = leafblower.tree.Tree { root_path: "/a", names: std.bytes.Bytes.from_vec(std.bytes.of_str("abcc")) }
+    t.nodes.push(leafblower.tree.Node { first: 1, count: 2, bits: leafblower.tree.DIR, name_at: 0, name_len: 1 })
+    t.nodes.push(leafblower.tree.Node { first: 3, count: 1, bits: leafblower.tree.DIR, name_at: 1, name_len: 1 })
+    t.nodes.push(leafblower.tree.Node { size: 5, name_at: 2, name_len: 2 })
+    t.nodes.push(leafblower.tree.Node { size: 7, parent: 1, name_at: 2, name_len: 1 })
+    t.finish()
+    let cases: [(str, Option<u32>); 9] = [
+        ("/a", .Some(0)), ("/a/", .Some(0)), ("/a/b", .Some(1)), ("/a/cc", .Some(2)), ("/a/b/c", .Some(3)), ("/a/c", .None), ("/ab", .None), ("/", .None), ("", .None)
+    ]
+    for c in cases { assert t.find(std.bytes.of_str(c.0)) == c.1 }
+    t.remove(1)
+    assert t.find(std.bytes.of_str("/a/b/c")) == .None
+    t.root_path = "/"
+    assert t.find(std.bytes.of_str("/")) == .Some(0) && t.find(std.bytes.of_str("/cc")) == .Some(2)
+}

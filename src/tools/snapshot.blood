@@ -2,9 +2,9 @@
 /// `blood run leafblower.snapshot.main -- FOLDER OUT_DIR`. Reads FOLDER; moves nothing.
 namespace leafblower.snapshot
 
-struct Shot { sh: ui.Window, scene: ui.Scene<leafblower.app.Msg>, app: leafblower.app.App }
+struct Shot { sh: ui.Window, scene: ui.Scene<leafblower.app.Msg>, app: leafblower.app.App, dir: str }
 
-fn Shot.save(mut s: Shot, dir: str, name: str) needs { ui.WindowHost, std.sys.Stdio, std.sys.Clock } {
+fn Shot.save(mut s: Shot, name: str) needs { ui.WindowHost, std.sys.Stdio, std.sys.Clock } {
     let _ = s.sh.set_theme(if s.app.is_dark { .Dark } else { .Light })
     for _i in 0..12u64 {
         s.scene.invalidate()
@@ -20,67 +20,131 @@ fn Shot.save(mut s: Shot, dir: str, name: str) needs { ui.WindowHost, std.sys.St
         for k in 0..n { let _ = ui.engine.route_event_step_with(mut s.sh, ev[k], mut s.scene, mut s.app, leafblower.app.draw, leafblower.app.on) }
         std.sys.Clock.sleep(std.time.millis(35))
     }
-    let _ = s.sh.screenshot("$dir/$name.png")
+    let _ = s.sh.screenshot("${s.dir}/$name.png")
+}
+
+/// In both looks.
+fn Shot.both(mut s: Shot, name: str) needs { ui.WindowHost, std.sys.Stdio, std.sys.Clock } {
+    s.app.is_dark = true
+    s.save(name)
+    s.app.is_dark = false
+    s.save("$name-light")
+    s.app.is_dark = true
+}
+
+fn Shot.resize(mut s: Shot, w: f32, h: f32) needs { ui.WindowHost } {
+    s.app.resize(w, h)
+    s.sh.set_logical_size(w.to_u32(), h.to_u32())
+    let _ = s.sh.post_event(ui.engine.EV_RESIZE, 0, w.to_i32() * 16, h.to_i32() * 16)
+}
+
+/// Presses the tab key.
+fn Shot.tab(mut s: Shot, times: u64) {
+    for _i in 0..times { s.scene.input_with(mut s.app, .Key { key: .Tab }, leafblower.app.draw, leafblower.app.on) }
+}
+
+/// Opens the question about what is selected.
+fn Shot.ask(mut s: Shot, home: str) needs { leafblower.disk.Sys, std.tasks.Tasks } {
+    s.app.update(.Do(.Trash))
+    let verdicts: Vec<leafblower.trash.Verdict> = []
+    for id in s.app.targets() { verdicts.push(leafblower.trash.judge(leafblower.trash.item(s.app.tree, id), home, Atomic.new(false))) }
+    s.app.ask(move verdicts)
+}
+
+fn Shot.click(mut s: Shot, row: u64, add: bool = false) {
+    if row < s.app.rows.len() { s.app.update(.RowDown { id: s.app.rows[row], right: false, clicks: 1, add, range: false }) }
 }
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     let args = std.os.args()
     if args.len() != 2 { std.sys.Stdio.eprintln("usage: snapshot FOLDER OUT_DIR"); return 64 }
-    let (root, dir) = (args[0].clone(), args[1].clone())
+    let root = args[0].clone()
     provide { ui.WindowHost, leafblower.disk.Sys, leafblower.mac.Native, std.tasks.PoolTasks } {
         let app = leafblower.app.App { home: root.clone(), w: 1280.0, h: 800.0, wall_ns: std.sys.Clock.wall().ns, now_ns: std.perf.now_ns(), has_full_access: false, leaf: 1.0 }
         app.places = leafblower.app.places(root)
-        app.places.retain { p => p.symbol != "externaldrive.fill" }
+        app.places.retain { p => p.symbol != "externaldrive" }
         app.capacity = leafblower.mac.capacity(root)
         let sh = ui.Window.open(app.w, app.h, "Leafblower", .Dark, ui.SurfaceMode.Headless {})
         if !sh.is_open() { return 2 }
-        let s = Shot { sh: move sh, scene: ui.Scene.open<leafblower.app.Msg>(1024, app.w, app.h), app: move app }
-        s.save(dir, "1-welcome")
-        s.app.is_dark = false
-        s.save(dir, "1-welcome-light")
-        s.app.is_dark = true
+        let s = Shot { sh: move sh, scene: ui.Scene.open<leafblower.app.Msg>(1024, app.w, app.h), app: move app, dir: args[1].clone() }
+        s.both("01-welcome")
 
         let totals = Mutex.new(leafblower.scan.Totals {})
         s.app.begin_scan(root)
+        s.save("02-begin")
         let r = leafblower.scan.run(root, root, Atomic.new(false), totals)
         s.app.now_ns += 2_000_000_000
         s.app.show_progress(leafblower.scan.read(totals))
         let _ = Mutex.into_inner(move totals)
-        s.save(dir, "2-scanning")
+        s.save("02-scanning")
         s.app.end_scan(move r)
-        s.save(dir, "3-map")
-
+        s.both("03-map")
         if s.app.rows.is_empty() { return 1 }
-        s.app.update(.RowDown { id: s.app.rows[0], right: false, clicks: 1, add: false, range: false })
-        s.app.update(.Pick(.Rebuildable))
-        s.save(dir, "4-rebuildable")
-        s.app.is_dark = false
+
         s.app.update(.Pick(.Largest))
-        s.save(dir, "5-light")
+        s.click(1)
+        s.app.hover = .Some(s.app.rows[0])
+        s.both("04-selected")
+        s.app.update(.Pick(.Rebuildable))
+        s.app.update(.All)
+        s.both("05-rebuildable")
+        s.app.update(.Do(.Clear))
+        s.app.update(.Pick(.Contents))
         s.app.update(.Filter(s.app.tree.node(0).kind()))
-        s.save(dir, "6-filter")
+        s.both("06-filter")
         s.app.update(.Cancel)
-        s.app.is_dark = true
         s.app.update(.Query("a"))
-        s.save(dir, "7-search")
+        s.both("07-search")
+        s.app.update(.Query("no such name"))
+        s.save("08-nothing-found")
         s.app.update(.Cancel)
-        s.app.update(.Do(.Trash))
-        let verdicts: Vec<leafblower.trash.Verdict> = []
-        for id in s.app.targets() { verdicts.push(leafblower.trash.judge(leafblower.trash.item(s.app.tree, id), root, Atomic.new(false))) }
-        s.app.ask(move verdicts)
-        s.save(dir, "8-dialog")
+
+        s.app.update(.Pick(.Largest))
+        s.click(0)
+        s.ask(root)
+        s.both("09-question")
         s.app.update(.Cancel)
+        s.app.update(.Pick(.Contents))
+        s.click(0)
+        s.ask(root)
+        s.save("10-refused")
+        s.app.update(.Cancel)
+        for i in 1..s.app.rows.len() { s.click(i, true) }
+        s.ask(root)
+        s.save("11-many")
+        s.tab(1)
+        s.save("11-many-focus")
+        s.app.update(.Cancel)
+
         // Something to undo, for the button.
         s.app.trashed.push(leafblower.app.Batch { scan: 0, items: [] })
-        s.app.say(leafblower.app.Toast { text: "Moved 3 items to the Trash, 4.21 GB. Empty it to free the space.", can_undo: true })
         s.app.enter(s.app.rows[0])
         s.app.zoom = .None
-        s.save(dir, "9-inside")
+        s.app.update(.Do(.Clear))
+        s.app.say(leafblower.app.Toast { text: "Moved 3 items to the Trash, 4.21 GB. Empty it to free the space.", can_undo: true })
+        s.both("12-moved")
         s.app.toast = .None
-        s.app.resize(1000.0, 540.0)
-        s.sh.set_logical_size(1000, 540)
-        let _ = s.sh.post_event(ui.engine.EV_RESIZE, 0, 1000 * 16, 540 * 16)
-        s.save(dir, "10-smallest")
+
+        s.resize(1000.0, 540.0)
+        s.click(0)
+        s.save("13-smallest")
+        s.app.say(leafblower.app.Toast { text: "Moved 2 items to the Trash, 1 could not be moved. a very long name of a file.mov: You don’t have permission to access the folder that it is in.", is_error: true, can_undo: true })
+        s.save("14-smallest-error")
+        s.app.toast = .None
+        s.app.go(0)
+        s.app.zoom = .None
+        s.app.update(.Do(.Inspector))
+        s.save("15-smallest-map")
+        s.resize(1280.0, 800.0)
+        s.app.update(.Do(.Sidebar))
+        s.save("16-only-map")
+        s.app.update(.Do(.Sidebar))
+        s.app.update(.Do(.Inspector))
+        s.resize(2560.0, 1440.0)
+        s.both("17-big")
+        s.resize(1000.0, 540.0)
+        s.tab(3)
+        s.both("18-focus")
         s.sh.close()
     }
     0

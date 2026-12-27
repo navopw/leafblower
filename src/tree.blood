@@ -99,6 +99,31 @@ pub fn Tree.path(t: Tree, id: u32) -> Vec<u8> {
     out.into_vec()
 }
 
+/// The item at an absolute path, if the scan covered it and it is still there.
+pub fn Tree.find(t: Tree, path: [u8]) -> Option<u32> {
+    if t.is_empty() { return .None }
+    let root = std.bytes.of_str(t.root_path)
+    // "/" ends in the slash that every other root lacks.
+    let from = if root.len() == 1 { 0 } else { root.len() }
+    if path.len() < from || !path[..from].eq(root[..from]) || (path.len() > from && path[from] != '/') { return .None }
+    let at = ROOT
+    let i = from
+    while i < path.len() {
+        if path[i] == '/' { i += 1; continue }
+        let end = i
+        while end < path.len() && path[end] != '/' { end += 1 }
+        let n = t.node(at)
+        let found: Option<u32> = .None
+        for id in n.first..n.first + n.count {
+            if t.name_bytes(id).eq(path[i..end]) && !t.node(id).has(REMOVED) { found = .Some(id); break }
+        }
+        let .Some(id) = found else { return .None }
+        at = id
+        i = end
+    }
+    .Some(at)
+}
+
 pub fn Tree.is_inside(t: Tree, id: u32, folder: u32) -> bool {
     let at = id
     // A child always has a higher id than its parent.

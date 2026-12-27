@@ -20,7 +20,7 @@ enum { EV_MENU = 9 };
 enum {
     CMD_OPEN = 1, CMD_RESCAN, CMD_TRASH, CMD_QUICK_LOOK, CMD_REVEAL, CMD_COPY_PATH, CMD_BACK, CMD_FORWARD,
     CMD_UP, CMD_ENTER, CMD_HOME, CMD_FIND, CMD_INSPECTOR, CMD_ZOOM_IN, CMD_ZOOM_OUT, CMD_DROPPED,
-    CMD_SYSTEM, CMD_CLEAR,
+    CMD_SYSTEM, CMD_CLEAR, CMD_SIDEBAR,
 };
 
 static uint64_t g_host;
@@ -179,10 +179,13 @@ static void build_menus(void) {
     add(edit, @"Deselect All", CMD_CLEAR, @"a", cmd | shift, go);
 
     NSMenu *view = [NSApp.mainMenu itemAtIndex:3].submenu;
-    NSMenuItem *side = add(view, @"Show or Hide Details", CMD_INSPECTOR, @"i", cmd | opt, go);
-    [view removeItem:side];
-    [view insertItem:side atIndex:0];
-    [view insertItem:NSMenuItem.separatorItem atIndex:1];
+    NSMenuItem *places = add(view, @"Show or Hide Sidebar", CMD_SIDEBAR, @"s", cmd | NSEventModifierFlagControl, go);
+    NSMenuItem *list = add(view, @"Show or Hide List", CMD_INSPECTOR, @"i", cmd | opt, go);
+    for (NSMenuItem *item in @[ list, places ]) {
+        [view removeItem:item];
+        [view insertItem:item atIndex:0];
+    }
+    [view insertItem:NSMenuItem.separatorItem atIndex:2];
 
     NSMenu *nav = submenu(@"Go", 4);
     add(nav, @"Back", CMD_BACK, @"[", cmd, go);
@@ -396,4 +399,37 @@ void lb_open_privacy_settings(void) {
     @autoreleasepool {
         [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"]];
     }
+}
+
+// Tooltips belong to macOS: they need no view of their own, and it knows when to show them.
+static NSMutableArray<NSString *> *g_tips;
+
+void lb_clear_tips(void) {
+    [main_window().contentView removeAllToolTips];
+    g_tips = [NSMutableArray array];
+}
+
+// In points from the top left of the window.
+void lb_tip(double x, double y, double w, double h, const char *text) {
+    @autoreleasepool {
+        NSView *view = main_window().contentView;
+        NSString *tip = @(text);
+        // The view does not keep its owners alive.
+        [g_tips addObject:tip];
+        [view addToolTipRect:NSMakeRect(x, view.isFlipped ? y : view.bounds.size.height - y - h, w, h) owner:tip userData:NULL];
+    }
+}
+
+// Same order as `Setting` in src/mac.blood.
+static NSString *const SETTINGS[] = { @"ShowsPlaces", @"ShowsList", @"ListWidth" };
+
+int32_t lb_setting(int32_t which, int32_t fallback) {
+    @autoreleasepool {
+        NSNumber *value = [NSUserDefaults.standardUserDefaults objectForKey:SETTINGS[which]];
+        return [value isKindOfClass:NSNumber.class] ? value.intValue : fallback;
+    }
+}
+
+void lb_set_setting(int32_t which, int32_t value) {
+    @autoreleasepool { [NSUserDefaults.standardUserDefaults setInteger:value forKey:SETTINGS[which]]; }
 }

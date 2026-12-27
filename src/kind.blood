@@ -20,12 +20,12 @@ pub fn from_index(i: u64) -> Kind {
 pub fn Kind.label(k: Kind) -> str {
     match k {
         .Other => "Other"
-        .Media => "Photos, video, audio"
-        .Archive => "Archives & disk images"
-        .App => "Apps & binaries"
+        .Media => "Media"
+        .Archive => "Archives"
+        .App => "Apps"
         .Document => "Documents"
-        .Code => "Code & text"
-        .Data => "Databases & models"
+        .Code => "Code"
+        .Data => "Data"
     }
 }
 

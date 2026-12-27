@@ -22,12 +22,12 @@ pub enum Shape {
 @derive(Copy)
 pub struct Tile { pub id: u32, pub rect: Rect, pub depth: u32, pub shape: Shape }
 
-/// Space between neighbours.
-const GAP: f32 = 2.0
+/// Space between neighbours: part of each tile's share, at its right and bottom.
+pub const GAP: f32 = 1.0
 /// Height of a folder's title strip.
-pub const HEADER: f32 = 20.0
+pub const HEADER: f32 = 19.0
 /// Space between a folder's edge and its contents.
-const PADDING: f32 = 3.0
+const PADDING: f32 = 2.0
 /// Folders with a shorter side below this are one block; deeper ones need more room to open.
 const MIN_GROUP: f32 = 64.0
 const MIN_DEEP_GROUP: f32 = 170.0
@@ -73,9 +73,9 @@ priv fn fill(t: leafblower.tree.Tree, folder: u32, bounds: Rect, depth: u32, mut
 
     let rects = squarify(areas, bounds)
     for i in 0..rects.len() {
-        let r = rects[i].inset(GAP / 2.0)
+        let r = on_grid(rects[i])
         // Slivers only look like scratches.
-        if r.w < 1.5 || r.h < 1.5 { continue }
+        if r.w < 2.0 || r.h < 2.0 { continue }
         if i >= ids.len() {
             tiles.push(Tile { id: folder, rect: r, depth, shape: .Rest(hidden) })
             continue
@@ -89,8 +89,16 @@ priv fn fill(t: leafblower.tree.Tree, folder: u32, bounds: Rect, depth: u32, mut
     }
 }
 
+/// Whole points, so that every edge is sharp. Neighbours share an edge and round it alike.
+priv fn on_grid(r: Rect) -> Rect {
+    let x = std.f32.round(r.x)
+    let y = std.f32.round(r.y)
+    Rect { x, y, w: std.f32.round(r.x + r.w) - x - GAP, h: std.f32.round(r.y + r.h) - y - GAP }
+}
+
+/// Room for a folder's contents. The gap after the last tile lies in the padding.
 pub fn inside(r: Rect) -> Rect {
-    Rect { x: r.x + PADDING, y: r.y + HEADER, w: r.w - 2.0 * PADDING, h: r.h - HEADER - PADDING }
+    Rect { x: r.x + PADDING, y: r.y + HEADER, w: r.w - 2.0 * PADDING + GAP, h: r.h - HEADER - PADDING + GAP }
 }
 
 /// Children that take up space.

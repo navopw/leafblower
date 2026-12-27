@@ -106,6 +106,26 @@ test "the question answers to Escape and Enter, and only lists what may go" {
     }
 }
 
+test "the focused button of the question gets the keys" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        let t = Test.new(test_app(home)?)
+        for key in [ui.KeyIn.Enter, .Space] {
+            t.app.wants.clear()
+            t.app.selection = [id_of(t.app, "big")]
+            t.app.update(.Do(.Trash))
+            t.app.ask([leafblower.trash.judge(leafblower.trash.item(t.app.tree, id_of(t.app, "big")), home, Atomic.new(false))])
+            t.draw()
+            // The first one is Cancel.
+            t.key(.Tab)
+            t.key(key)
+            assert t.app.dialog is .None && t.app.wants.len() == 1
+        }
+    }
+}
+
 test "nothing but the question reacts while it is open" {
     provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
         let tmp = std.test.TempDir.with_prefix("leafblower")?
@@ -166,6 +186,11 @@ test "search, filter and the rebuildable list agree with the tree" {
         assert a.tab == .Contents && a.query == ""
         a.update(.Pick(.Rebuildable))
         assert a.rows.len() == 1 && a.rows[0] == id_of(a, "web/node_modules")
+        assert a.dim.contains(true)
+        // Where there is nothing to point out, the map stays as it is.
+        a.go(id_of(a, "big"))
+        assert a.rows.is_empty() && !a.dim.contains(true)
+        a.go(0)
         a.update(.Pick(.Largest))
         a.update(.Filter(.Archive))
         assert a.rows.len() == 1 && a.rows[0] == id_of(a, "big/deep/two.zip")
@@ -332,7 +357,7 @@ test "long names stay on one line" {
         let id = id_of(t.app, name)
         t.app.selection = [id]
         t.draw()
-        let row = ui.key("root").child("body").child("details").child("panel").child("list-0-0").child("row").index(id.to_u64())
+        let row = ui.key("root").child("body").child("main").child("middle").child("list").child("panel").child("rows-0-0").child("row").index(id.to_u64())
         let title = t.scene.rect_of(row.child("text").child("name"))
         assert title is .Some(r) && r.h < 20.0
     }
@@ -346,4 +371,121 @@ test "the leaf appears once and then the app rests" {
     assert !a.tick(a.now_ns + 16_000_000)
     let calm = App { now_ns: 1, is_calm: true }
     assert !calm.tick(16_000_000)
+}
+
+test "a place that the scan covers is entered, any other is scanned" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        let a = test_app(home)?
+        for path in [home.clone(), "$home/big", "$home/gone", "/Applications"] { a.places.push(Place { name: "", path: path.clone(), symbol: "" }) }
+        assert a.place() == .Some(0)
+        a.update(.Place(1))
+        assert a.at == id_of(a, "big") && a.wants.is_empty() && a.place() == .Some(1)
+        a.go(id_of(a, "big/deep"))
+        assert a.place() == .Some(1)
+        a.update(.Place(0))
+        assert a.at == 0 && a.wants.is_empty()
+        a.update(.Place(2))
+        assert a.at == 0 && a.wants.len() == 1 && a.wants[0] is .Scan(p) && p == "$home/gone"
+        a.update(.Place(3))
+        assert a.wants.len() == 2
+    }
+}
+
+test "the map gets all the room that the columns leave" {
+    let a = App { w: 1280.0, h: 800.0 }
+    assert a.map().x == SIDEBAR && a.map().w == 1280.0 - SIDEBAR - LIST && a.map().h == 800.0 - TOOLBAR - BAR
+    a.update(.Do(.Inspector))
+    assert a.map().w == 1280.0 - SIDEBAR
+    a.update(.Do(.Sidebar))
+    assert a.map().x == 0.0 && a.map().w == 1280.0
+    a.update(.Do(.Inspector))
+    a.list_w = 5000.0
+    assert a.map().w == 1280.0 - LIST_MOST
+    // A narrow window takes the room from the list before the map gets too small.
+    a.update(.Do(.Sidebar))
+    a.resize(800.0, 540.0)
+    assert a.map().w >= MAP_LEAST && a.list_w == 5000.0
+}
+
+test "a search borrows the list and the tab, and gives both back" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let a = test_app(leafblower.disk.test_root(tmp)?)?
+        a.update(.Pick(.Largest))
+        a.update(.Do(.Inspector))
+        assert !a.shows_list
+        a.update(.Query("tw"))
+        a.update(.Query("two"))
+        assert a.shows_list && a.tab == .Found
+        a.update(.Cancel)
+        assert !a.shows_list && a.tab == .Largest
+        // Somebody who shows it on purpose keeps it.
+        a.update(.Do(.Inspector))
+        a.update(.Query("two"))
+        a.update(.Cancel)
+        assert a.shows_list
+    }
+}
+
+test "selecting and its bar never move the map or cover it" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let app = test_app(leafblower.disk.test_root(tmp)?)?
+        app.resize(1000.0, 540.0)
+        let t = Test.new(move app)
+        let main = ui.key("root").child("body").child("main")
+        let map_id = main.child("middle").child("map")
+        let .Some(before) = t.scene.rect_of(map_id) else { fail std.sys.IoError { path: "", kind: .NotFound } }
+        t.key(.Char { ch: 'a' }, ui.Mods { cmd: true })
+        assert t.app.selection.len() == t.app.rows.len()
+        for is_error in [false, true] {
+            t.app.say(Toast { text: "Moved 2 items to the Trash, 1 could not be moved. a very long name of a file.mov: You do not have permission to access the folder that it is in.", is_error })
+            t.draw()
+            assert t.scene.rect_of(map_id) == .Some(before)
+            assert t.scene.rect_of(main.child("bar")) is .Some(bar) && bar.y >= before.y + before.h && bar.y + bar.h <= 540.1
+            // An error is read before anything else is done; good news makes way for the selection.
+            assert (t.scene.rect_of(main.child("bar").child("toast")) is .Some(_)) == is_error
+            let button = t.scene.rect_of(main.child("bar").child("tray").child("trash"))
+            assert (button is .Some(_)) == !is_error
+            if button is .Some(r) { assert r.x + r.w <= 1000.0 }
+        }
+    }
+}
+
+test "every button without words has a tooltip that finds it" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let t = Test.new(test_app(leafblower.disk.test_root(tmp)?)?)
+        let seen: Vec<bool> = Vec.filled<bool>(tips().len(), false)
+        for _i in 0..2u64 {
+            let all = tips()
+            for i in 0..all.len() { if t.scene.rect_of(all[i].0) is .Some(_) { seen[i] = true } }
+            t.app.update(.Do(.Sidebar))
+            t.draw()
+        }
+        assert !seen.contains(false)
+    }
+}
+
+fn light_of(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+/// As WCAG defines it. Colours are linear already.
+fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (light_of(a), light_of(b))
+    (std.num.max(x, y) + 0.05) / (std.num.min(x, y) + 0.05)
+}
+
+test "text is readable on everything it lies on" {
+    for is_dark in [true, false] {
+        let l = Look.of(App { is_dark })
+        for ink in [l.text, l.quiet, l.faint] { assert contrast(ink, l.bg) >= 4.5 && contrast(ink, l.side) >= 4.5 }
+        for k in leafblower.kind.ALL { assert contrast(white(1.0), l.kind(k)) >= 4.85 }
+        for depth in 0..8u32 { assert contrast(l.quiet, group_fill(l, depth)) >= 4.5 }
+    }
 }

@@ -12,6 +12,8 @@ struct Desk {
     app: App
     /// Whether the display asks for a frame at every refresh.
     is_live: bool = false
+    /// The layout the tooltips were placed for.
+    tips_for: Option<(f32, bool, Phase)> = .None
 }
 
 pub struct Start {
@@ -90,6 +92,15 @@ fn Desk.frame(mut d: Desk, is_moving: bool) needs { ui.WindowHost } {
     }
 }
 
+/// Tells macOS where the buttons without words are, whenever they have moved.
+fn Desk.place_tips(mut d: Desk) needs { leafblower.mac.Native } {
+    let now: Option<(f32, bool, Phase)> = .Some((d.app.w, d.app.shows_places, d.app.phase))
+    if d.tips_for == now { return }
+    d.tips_for = now
+    leafblower.mac.clear_tips()
+    for t in tips() { if d.scene.rect_of(t.0) is .Some(r) { leafblower.mac.tip(r.x, r.y, r.w, r.h, t.1) } }
+}
+
 pub fn App.resize(mut a: App, w: f32, h: f32) {
     if w <= 0.0 || h <= 0.0 || (w == a.w && h == a.h) { return }
     a.w = w
@@ -115,6 +126,7 @@ pub fn open(start: Start) -> u8
     app.is_calm = leafblower.mac.reduces_motion()
     app.has_full_access = start.is_sandbox || leafblower.mac.has_full_access()
     app.places = places(start.home)
+    if !start.is_sandbox { app.recall() }
     app.capacity = leafblower.mac.capacity(start.home)
     let scene = ui.Scene.open<Msg>(1024, app.w, app.h)
     if app.is_calm { scene.prefer(.Reduced) }
@@ -133,7 +145,7 @@ pub fn open(start: Start) -> u8
     scope {
         let worker = fork { work_until_quit(asks, tells, wanted, stop, totals, home, host) }
         let _ = desk.sh.set_visible(true)
-        run_loop(move desk, asks, tells, wanted, stop, totals)
+        run_loop(move desk, asks, tells, wanted, stop, totals, !start.is_sandbox)
         wanted.store(0, .SeqCst)
         stop.store(true, .SeqCst)
         let _ = asks.send(.Quit)
@@ -154,7 +166,7 @@ fn dress(mut sh: ui.Window, a: App) needs { ui.WindowHost, leafblower.mac.Native
 
 fn run_loop(
     move first: Desk, asks: std.sync.Channel<Ask>, tells: std.sync.Channel<Tell>, wanted: std.sync.Atomic<u64>
-    stop: std.sync.Atomic<bool>, totals: std.sync.Mutex<leafblower.scan.Totals>
+    stop: std.sync.Atomic<bool>, totals: std.sync.Mutex<leafblower.scan.Totals>, remembers: bool
 ) needs { ui.WindowHost, leafblower.mac.Native, leafblower.disk.Sys, Callback, std.sys.Clock, std.sys.Fs } {
     let host = first.sh.host_handle()
     let slot = std.hot.box_new<Desk>(move first)
@@ -179,6 +191,7 @@ fn run_loop(
         let commands = d.app.commands()
         if commands != menu { menu = commands; leafblower.mac.enable(commands) }
         d.frame(is_moving)
+        d.place_tips()
 
         let wait: u64 = if !d.app.wants.is_empty() { 0 } else if is_moving || d.scene.wants_frame_now() { 16 }
             else if d.app.phase == .Scanning { 40 } else if !(d.app.toast is .None) { 500 } else { 2000 }
@@ -201,7 +214,21 @@ fn run_loop(
         std.hot.box_put<Desk>(slot, move after)
     }
     let last: Desk = std.hot.box_into_inner<Desk>(slot)
+    if remembers { last.app.remember() }
     last.sh.close()
+}
+
+/// The columns as they were when the app was last closed.
+priv fn App.recall(mut a: App) needs { leafblower.mac.Native } {
+    a.shows_places = leafblower.mac.setting(.ShowsPlaces, 1) != 0
+    a.shows_list = leafblower.mac.setting(.ShowsList, 1) != 0
+    a.list_w = leafblower.mac.setting(.ListWidth, LIST.to_i32()).to_f32()
+}
+
+priv fn App.remember(a: App) needs { leafblower.mac.Native } {
+    leafblower.mac.set_setting(.ShowsPlaces, if a.shows_places { 1 } else { 0 })
+    leafblower.mac.set_setting(.ShowsList, if a.shows_list && !a.is_list_lent { 1 } else { 0 })
+    leafblower.mac.set_setting(.ListWidth, a.list_w.to_i32())
 }
 
 fn Desk.menu(mut d: Desk, c: leafblower.mac.Command) needs { ui.WindowHost, leafblower.mac.Native, leafblower.disk.Sys } {
@@ -299,17 +326,17 @@ priv fn App.paths(a: App) -> Vec<Vec<u8>> {
 }
 
 pub fn places(home: str) -> Vec<Place> needs { leafblower.mac.Native, leafblower.disk.Sys } {
-    let out: Vec<Place> = [Place { name: "Home", path: home.clone(), symbol: "house.fill" }]
+    let out: Vec<Place> = [Place { name: "Home", path: home.clone(), symbol: "house" }]
     let known: [(str, str); 6] = [
-        ("Desktop", "menubar.dock.rectangle"), ("Documents", "doc.fill"), ("Downloads", "arrow.down.circle.fill")
-        ("Projects", "hammer.fill"), ("Developer", "hammer.fill"), ("Library", "building.columns.fill")
+        ("Desktop", "menubar.dock.rectangle"), ("Documents", "doc"), ("Downloads", "arrow.down.circle")
+        ("Projects", "hammer"), ("Developer", "hammer"), ("Library", "building.columns")
     ]
     for k in known {
         let path = "$home/${k.0}"
         if (try leafblower.disk.stat(path)).is_ok() { out.push(Place { name: k.0.clone(), path, symbol: k.1.clone() }) }
     }
-    out.push(Place { name: "Applications", path: "/Applications", symbol: "square.grid.2x2.fill" })
-    out.push(Place { name: "Macintosh HD", path: "/", symbol: "internaldrive.fill" })
-    for path in leafblower.mac.volumes() { out.push(Place { name: leafblower.scan.base_name(path), path: path.clone(), symbol: "externaldrive.fill" }) }
+    out.push(Place { name: "Applications", path: "/Applications", symbol: "square.grid.2x2" })
+    out.push(Place { name: "Macintosh HD", path: "/", symbol: "internaldrive" })
+    for path in leafblower.mac.volumes() { out.push(Place { name: leafblower.scan.base_name(path), path: path.clone(), symbol: "externaldrive" }) }
     out
 }

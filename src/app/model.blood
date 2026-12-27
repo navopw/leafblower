@@ -47,6 +47,10 @@ pub enum Msg {
     Settings
     Step(i64)
     OpenRow
+    /// Selects every row of the list.
+    All
+    /// The edge of the list was dragged to this place in the window.
+    ListEdge(f32)
 }
 
 /// A place in the sidebar.
@@ -87,14 +91,16 @@ pub struct Zoom {
     pub t: f32 = 0.0
 }
 
-/// Space around the panels at the sides.
-pub const EDGE: f32 = 8.0
-/// The columns at the sides, with that space.
-pub const SIDEBAR: f32 = 230.0
-pub const DETAILS: f32 = 324.0
+/// The columns at the sides, with the hairline that ends them. The map gets everything else.
+pub const SIDEBAR: f32 = 200.0
+pub const LIST: f32 = 240.0
+const LIST_LEAST: f32 = 200.0
+const LIST_MOST: f32 = 460.0
+/// However wide the list is dragged, the map keeps at least this.
+const MAP_LEAST: f32 = 320.0
 pub const TOOLBAR: f32 = 52.0
-pub const STATUS: f32 = 30.0
-pub const MARGIN: f32 = 12.0
+/// The bar below the map: what is under the pointer, what is selected, what just happened.
+pub const BAR: f32 = 40.0
 pub const ZOOM_NS: u64 = 280_000_000
 /// Rows the list draws; there is always a map for the rest.
 pub const ROWS: u64 = 250
@@ -151,7 +157,13 @@ pub struct App {
     pub query: str = ""
     pub found: Vec<u32> = []
     pub found_total: u64 = 0
-    pub shows_details: bool = true
+    pub shows_places: bool = true
+    pub shows_list: bool = true
+    /// The list only came out for a search, and goes away with it.
+    pub is_list_lent: bool = false
+    pub list_w: f32 = LIST
+    /// The tab to go back to after a search.
+    pub tab_before: Tab = .Contents
 
     pub dialog: Option<Dialog> = .None
     /// Which scan, or which check, an answer has to belong to.
@@ -163,11 +175,19 @@ pub struct App {
     pub wants: Vec<Want> = []
 }
 
+/// Where the map and the list begin.
+pub fn App.left(a: App) -> f32 { if a.shows_places { SIDEBAR } else { 0.0 } }
+
+/// How wide the list is right now: as wide as it was dragged, as long as the map has its room.
+pub fn App.list_width(a: App) -> f32 {
+    if !a.shows_list { return 0.0 }
+    std.num.clamp(std.num.min(a.list_w, a.w - a.left() - MAP_LEAST), LIST_LEAST, LIST_MOST)
+}
+
 pub fn App.map(a: App) -> leafblower.layout.Rect {
-    let details = if a.shows_details { DETAILS } else { 0.0 }
     leafblower.layout.Rect {
-        x: SIDEBAR + MARGIN, y: TOOLBAR
-        w: std.num.max(a.w - SIDEBAR - details - 2.0 * MARGIN, 10.0), h: std.num.max(a.h - TOOLBAR - STATUS, 10.0)
+        x: a.left(), y: TOOLBAR
+        w: std.num.max(a.w - a.left() - a.list_width(), 10.0), h: std.num.max(a.h - TOOLBAR - BAR, 10.0)
     }
 }
 
@@ -182,7 +202,8 @@ pub fn App.selected_bytes(a: App) -> u64 {
 /// Lays out the map again: after a resize, a move or a change.
 pub fn App.relayout(mut a: App) {
     let m = a.map()
-    a.tiles = leafblower.layout.layout(a.tree, a.at, leafblower.layout.Rect { w: m.w, h: m.h })
+    // Every tile leaves a gap at its right and bottom; the last one falls outside.
+    a.tiles = leafblower.layout.layout(a.tree, a.at, leafblower.layout.Rect { w: m.w + leafblower.layout.GAP, h: m.h + leafblower.layout.GAP })
     a.redim()
 }
 
@@ -192,7 +213,8 @@ pub fn App.redim(mut a: App) {
 
 priv fn dimmed(a: App, tiles: Vec<leafblower.layout.Tile>) -> Vec<bool> {
     let out: Vec<bool> = Vec.filled<bool>(tiles.len(), false)
-    if !(a.tab is .Found) && a.filter is .None && !(a.tab is .Rebuildable) { return out }
+    // An empty list has nothing to point out. A search that finds nothing does say so on the map.
+    if a.filter is .None && (a.tab is .Contents | .Largest || (a.tab is .Rebuildable && a.rows.is_empty())) { return out }
     // Everything that has to stay bright: the matches and the folders around them.
     let lit = Set.new<u32>()
     let hits = Set.new<u32>()
@@ -340,8 +362,12 @@ pub fn App.search(mut a: App) {
     a.found_total = r.total
 }
 
-/// Items an action applies to: the selection.
-pub fn App.targets(a: App) -> Vec<u32> { leafblower.trash.outermost(a.tree, a.selection) }
+/// Items an action applies to: the selection, biggest first.
+pub fn App.targets(a: App) -> Vec<u32> {
+    let ids = leafblower.trash.outermost(a.tree, a.selection)
+    leafblower.tree.sort_by_size(a.tree, mut ids)
+    ids
+}
 
 /// Putting back would have to wait for a scan that runs.
 pub fn App.has_undo(a: App) -> bool { !a.trashed.is_empty() && a.phase != .Scanning }
@@ -350,7 +376,7 @@ pub fn App.has_undo(a: App) -> bool { !a.trashed.is_empty() && a.phase != .Scann
 pub fn App.commands(a: App) -> u32 {
     let is_asking = !(a.dialog is .None)
     if is_asking { return 0 }
-    let bits = leafblower.mac.bit(.Open) | leafblower.mac.bit(.Home) | leafblower.mac.bit(.Inspector)
+    let bits = leafblower.mac.bit(.Open) | leafblower.mac.bit(.Home) | leafblower.mac.bit(.Inspector) | leafblower.mac.bit(.Sidebar)
     if a.phase == .Ready {
         bits |= leafblower.mac.bit(.Rescan) | leafblower.mac.bit(.Find)
         if !a.selection.is_empty() { bits |= leafblower.mac.bit(.QuickLook) | leafblower.mac.bit(.Reveal) | leafblower.mac.bit(.CopyPath) | leafblower.mac.bit(.Trash) | leafblower.mac.bit(.Clear) | leafblower.mac.bit(.Enter) }
@@ -413,9 +439,19 @@ priv fn App.set_query(mut a: App, move q: str) {
     if a.query.is_empty() {
         a.found.clear()
         a.found_total = 0
-        if a.tab is .Found { a.tab = .Contents }
+        if a.tab is .Found { a.tab = a.tab_before }
+        if a.is_list_lent {
+            a.shows_list = false
+            a.is_list_lent = false
+            a.relayout()
+        }
     } else {
-        if was_empty { a.shows_details = true; a.relayout() }
+        if was_empty && !a.shows_list {
+            a.shows_list = true
+            a.is_list_lent = true
+            a.relayout()
+        }
+        if !(a.tab is .Found) { a.tab_before = a.tab }
         a.tab = .Found
         a.search()
     }
@@ -424,11 +460,39 @@ priv fn App.set_query(mut a: App, move q: str) {
 
 priv fn App.act(mut a: App, move msg: Msg) {
     match move msg {
-        .Place(i) => if i < a.places.len() { a.wants.push(.Scan(a.places[i].path.clone())) }
+        .Place(i) => if i < a.places.len() { a.visit(a.places[i].path.clone()) }
         .Do(c) => a.command(c)
         .Undo => if a.has_undo() { a.wants.push(.PutBack) }
         m => if a.phase == .Ready { a.browse(move m) }
     }
+}
+
+/// Goes to a place. What the last scan covered is there right away; anything else gets scanned.
+priv fn App.visit(mut a: App, path: str) {
+    if a.phase == .Ready && a.tree.find(std.bytes.of_str(path)) is .Some(id) {
+        let n = a.tree.node(id)
+        if id == a.at || (n.count > 0 && !n.has(leafblower.tree.MOUNT)) {
+            a.go(id)
+            return
+        }
+    }
+    a.wants.push(.Scan(path.clone()))
+}
+
+/// The place that holds the current folder: the closest one, if several do.
+pub fn App.place(a: App) -> Option<u64> {
+    if a.phase == .Welcome { return .None }
+    let at = if a.tree.is_empty() { a.root.clone() } else { std.text.from_utf8_lossy(a.tree.path(a.at)) }
+    let best: Option<u64> = .None
+    let longest: u64 = 0
+    for i in 0..a.places.len() {
+        let p = a.places[i].path
+        if p.len() > longest && (at == p || p == "/" || at.starts_with("$p/")) {
+            best = .Some(i)
+            longest = p.len()
+        }
+    }
+    best
 }
 
 priv fn App.browse(mut a: App, move msg: Msg) {
@@ -463,6 +527,15 @@ priv fn App.browse(mut a: App, move msg: Msg) {
         .Query(q) => a.set_query(move q)
         .Step(by) => a.step(by)
         .OpenRow => if a.selection.len() == 1 { a.enter(a.selection[0]) }
+        .All => if !a.rows.is_empty() {
+            a.selection = a.rows.clone()
+            a.anchor = a.rows[0]
+        }
+        .ListEdge(x) => {
+            a.list_w = std.num.clamp(a.w - x, LIST_LEAST, LIST_MOST)
+            a.zoom = .None
+            a.relayout()
+        }
         _ => {}
     }
 }
@@ -497,7 +570,13 @@ priv fn App.command(mut a: App, c: leafblower.mac.Command) {
         .Home => a.wants.push(.Scan(a.home.clone()))
         .Dropped => {}
         .Inspector => {
-            a.shows_details = !a.shows_details
+            a.shows_list = !a.shows_list
+            a.is_list_lent = false
+            a.zoom = .None
+            a.relayout()
+        }
+        .Sidebar => {
+            a.shows_places = !a.shows_places
             a.zoom = .None
             a.relayout()
         }
@@ -565,6 +644,9 @@ priv fn App.forget(mut a: App) {
     a.query = ""
     a.filter = .None
     a.tab = .Contents
+    a.tab_before = .Contents
+    if a.is_list_lent { a.shows_list = false }
+    a.is_list_lent = false
     a.insight = leafblower.tree.Insight {}
     a.dialog = .None
 }
@@ -583,7 +665,13 @@ pub fn App.show_progress(mut a: App, move t: leafblower.scan.Totals) {
     }
     a.tree = leafblower.tree.Tree { root_path: a.root.clone(), nodes: move nodes, names: move t.names }
     a.tree.finish()
-    if !a.tree.is_empty() { a.scan_near = std.text.from_utf8_lossy(a.tree.path(t.near)) }
+    a.rows.clear()
+    if !a.tree.is_empty() {
+        a.scan_near = std.text.from_utf8_lossy(a.tree.path(t.near))
+        a.rows = a.tree.children_by_size(0, 1)
+        a.rows.truncate(ROWS)
+    }
+    a.rows_total = a.rows.len()
     a.relayout()
 }
 

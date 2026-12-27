@@ -81,3 +81,17 @@ test "an empty folder has no tiles" {
     let t = leafblower.tree.Tree { nodes: [leafblower.tree.Node { bits: leafblower.tree.DIR }] }
     assert layout(t, 0, Rect { w: 100.0, h: 100.0 }).is_empty()
 }
+
+test "tiles sit on whole points, a gap apart" {
+    let t = sample()
+    let tiles = layout(t, 0, Rect { w: 601.0, h: 401.0 })
+    for a in tiles {
+        for n in [a.rect.x, a.rect.y, a.rect.w, a.rect.h] { assert n == std.f32.round(n) }
+        assert a.rect.x + a.rect.w <= 600.0 && a.rect.y + a.rect.h <= 400.0
+    }
+    // Side by side in the folder, or one above the other.
+    let (one, two) = (tiles[1].rect, tiles[2].rect)
+    assert two.x == one.x + one.w + GAP || two.y == one.y + one.h + GAP
+    let folder = tiles[0].rect
+    for a in [one, two] { assert a.x >= folder.x + PADDING && a.x + a.w <= folder.x + folder.w - PADDING && a.y + a.h <= folder.y + folder.h - PADDING }
+}
