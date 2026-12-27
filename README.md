@@ -31,7 +31,17 @@ clicks get you there, and what you don't need goes to the Trash. Changed your mi
 
 ## Get it
 
-You need macOS 15 or later on Apple silicon, Xcode 26 or later, and [Blood](https://github.com/anomalyco/blood) 0.0.25:
+[**Download the latest version**](https://github.com/navopw/leafblower/releases/latest), unzip it, and move
+Leafblower to your Applications folder. It needs macOS 15 or later on Apple silicon.
+
+Leafblower is not notarized by Apple, so macOS blocks it the first time. Allow it under *System Settings →
+Privacy & Security → Open Anyway*.
+
+To see everything, also allow it under *Privacy & Security → Full Disk Access*.
+
+### Build it yourself
+
+You need Xcode 26 or later and [Blood](https://github.com/anomalyco/blood) 0.0.25:
 
 ```bash
 curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
@@ -41,9 +51,8 @@ git clone https://github.com/navopw/leafblower && cd leafblower
 ./build.sh && open build/Leafblower.app
 ```
 
-To see everything, allow Leafblower under *System Settings → Privacy & Security → Full Disk Access*. The
-app is signed ad hoc, so macOS forgets that after each build. Set `CODESIGN_IDENTITY` to a certificate
-from your keychain to keep it.
+Your build is signed ad hoc, so macOS forgets granted permissions each time. Set `CODESIGN_IDENTITY` to a
+certificate from your keychain to keep them.
 
 ## Find your way
 
