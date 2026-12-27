@@ -7,6 +7,7 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 app=build/Leafblower.app
 mkdir -p build
+blood pkg fetch
 blood build -o build/leafblower
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"

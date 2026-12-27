@@ -100,6 +100,7 @@ are never downloaded. Local snapshots are not files, so they are not in the tota
 ## Hack on it
 
 ```bash
+blood pkg fetch                     # once per clone; build.sh does it too
 blood test                          # only works in temporary folders it makes itself
 build/leafblower --time ~           # time a scan, without a window
 

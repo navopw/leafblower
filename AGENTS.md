@@ -2,6 +2,7 @@
 
 A Blood package. `blood guide list` has the language and library topics.
 
+- In a fresh clone: `blood pkg fetch`, once. `./build.sh` does it too.
 - After an edit: `blood test`. Before you finish: `blood check`, `blood lint`, and `./build.sh`.
 - Look at changes to the interface without a window:
   `blood run leafblower.snapshot.main -- FOLDER OUT_DIR` writes a PNG of every state.
