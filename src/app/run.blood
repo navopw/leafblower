@@ -10,6 +10,8 @@ struct Desk {
     sh: ui.Window
     scene: ui.Scene<Msg>
     app: App
+    /// Whether the display asks for a frame at every refresh.
+    is_live: bool = false
 }
 
 pub struct Start {
@@ -81,7 +83,11 @@ fn sync_ime(mut sh: ui.Window) needs { ui.WindowHost } {
 fn Desk.frame(mut d: Desk, is_moving: bool) needs { ui.WindowHost } {
     let kind = d.scene.step_host_with(d.app, mut d.sh, draw)
     let active = is_moving || d.scene.wants_frame()
-    if !(kind is ui.engine.FrameKind.Idle) || d.sh.has_pending_submit() { let _ = d.sh.present(mut d.scene, kind, active) }
+    // When the last thing has come to rest, one more present turns the refreshes off.
+    if !(kind is ui.engine.FrameKind.Idle) || d.sh.has_pending_submit() || (d.is_live && !active) {
+        let _ = d.sh.present(mut d.scene, kind, active)
+        d.is_live = active
+    }
 }
 
 pub fn App.resize(mut a: App, w: f32, h: f32) {
