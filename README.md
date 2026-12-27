@@ -37,22 +37,6 @@ clicks get you there, and what you don't need goes to the Trash. Changed your mi
 It runs on macOS 15 or later, on Apple silicon and Intel. To see everything, also allow Leafblower under
 *Privacy & Security → Full Disk Access*.
 
-### Build it yourself
-
-You need Xcode 26 or later and [Blood](https://github.com/anomalyco/blood) 0.0.25:
-
-```bash
-curl -fsSLO https://github.com/anomalyco/blood/raw/v0.0.25/tools/install/install.sh
-sh install.sh --version 0.0.25
-
-git clone https://github.com/navopw/leafblower && cd leafblower
-./build.sh && open build/Leafblower.app
-./build.sh --dmg    # for Apple silicon and Intel, packed as a disk image (needs Python 3.11+)
-```
-
-Your build is signed ad hoc, so macOS forgets granted permissions each time. Set `CODESIGN_IDENTITY` to a
-certificate from your keychain to keep them.
-
 ## Find your way
 
 | To do this | Use |
@@ -109,10 +93,12 @@ are never downloaded. Local snapshots are not files, so they are not in the tota
 
 ## Hack on it
 
+Needs Xcode and [Blood](https://github.com/anomalyco/blood) (see `package.blood` for the toolchain version).
+
 ```bash
-blood pkg fetch                     # once per clone; build.sh does it too
-blood test                          # only works in temporary folders it makes itself
-build/leafblower --time ~           # time a scan, without a window
+./build.sh && open build/Leafblower.app   # also fetches packages
+blood test                                # only works in temporary folders it makes itself
+build/leafblower --time ~                 # time a scan, without a window
 
 # A pretend home folder, with a plain folder as its Trash. Nothing outside it can be moved.
 mkdir -p /tmp/try/home              # put some files in there
