@@ -7,10 +7,10 @@
 **A leaf blower for your disk. Find the big stuff, blow it away.**
 
 [![CI](https://github.com/navopw/leafblower/actions/workflows/ci.yml/badge.svg)](https://github.com/navopw/leafblower/actions/workflows/ci.yml)
-![macOS 15 or later](https://img.shields.io/badge/macOS-15%2B-111?logo=apple)
-![Apple silicon](https://img.shields.io/badge/Apple-silicon-111?logo=apple)
-[![Written in Blood](https://img.shields.io/badge/written_in-Blood-b3122b)](https://github.com/anomalyco/blood)
-[![MIT](https://img.shields.io/badge/license-MIT-22845c)](LICENSE)
+![macOS 15 or later](docs/badges/macos.svg)
+![Apple silicon](docs/badges/silicon.svg)
+[![Written in Blood](docs/badges/blood.svg)](https://github.com/anomalyco/blood)
+[![MIT](docs/badges/license.svg)](LICENSE)
 
 <img src="docs/demo.webp" width="920" alt="Scanning a home folder, zooming into Movies, finding rebuildable folders, moving one to the Trash and putting it back">
 
