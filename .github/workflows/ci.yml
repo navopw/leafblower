@@ -36,14 +36,12 @@ jobs:
 
       - name: Build
         run: |
-          ./build.sh
+          ./build.sh --dmg
           codesign --verify --deep --strict build/Leafblower.app
+          test "$(lipo -archs build/leafblower | wc -w)" -eq 2
           build/leafblower --time /usr/share
-
-      - name: Package
-        run: ditto -c -k --sequesterRsrc --keepParent build/Leafblower.app Leafblower.zip
 
       - uses: actions/upload-artifact@v7
         with:
           name: Leafblower
-          path: Leafblower.zip
+          path: build/Leafblower.dmg

@@ -12,3 +12,5 @@ A Blood package. `blood guide list` has the language and library topics.
 - `leafblower.trash.check` runs right before every move. Keep it that way, and add a test with every
   new rule.
 - Command numbers are in `src/mac.blood` and `mac/leafblower_mac.m`. Change both.
+- A release is `./build.sh --dmg` and a GitHub release named like its tag, `v2.0.0`. The file has to be
+  called `Leafblower.dmg`: the README links to `releases/latest/download/Leafblower.dmg`.

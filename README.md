@@ -8,9 +8,11 @@
 
 [![CI](https://github.com/navopw/leafblower/actions/workflows/ci.yml/badge.svg)](https://github.com/navopw/leafblower/actions/workflows/ci.yml)
 ![macOS 15 or later](docs/badges/macos.svg)
-![Apple silicon](docs/badges/silicon.svg)
+![Universal: Apple silicon and Intel](docs/badges/universal.svg)
 [![Written in Blood](docs/badges/blood.svg)](https://github.com/anomalyco/blood)
 [![MIT](docs/badges/license.svg)](LICENSE)
+
+[![Download for Mac](docs/badges/download.svg)](https://github.com/navopw/leafblower/releases/latest/download/Leafblower.dmg)
 
 <img src="docs/demo.webp" width="920" alt="Scanning a home folder, zooming into Movies, finding rebuildable folders, moving one to the Trash and putting it back">
 
@@ -29,15 +31,19 @@ clicks get you there, and what you don't need goes to the Trash. Changed your mi
 <img src="docs/look.webp" width="920" alt="The same window in dark and in light mode">
 </div>
 
-## Get it
+## Install
 
-[**Download the latest version**](https://github.com/navopw/leafblower/releases/latest), unzip it, and move
-Leafblower to your Applications folder. It needs macOS 15 or later on Apple silicon.
+1. **[Download Leafblower.dmg](https://github.com/navopw/leafblower/releases/latest/download/Leafblower.dmg)** and open it.
+2. Drag Leafblower to your Applications folder.
+3. Open it. macOS blocks the first launch, because the app is not notarized by Apple. Go to *System Settings →
+   Privacy & Security*, scroll down, and click *Open Anyway*. You only do this once.
 
-Leafblower is not notarized by Apple, so macOS blocks it the first time. Allow it under *System Settings →
-Privacy & Security → Open Anyway*.
+<div align="center">
+<img src="docs/install.png" width="600" alt="The disk image: drag Leafblower to the Applications folder">
+</div>
 
-To see everything, also allow it under *Privacy & Security → Full Disk Access*.
+It runs on macOS 15 or later, on Apple silicon and Intel. To see everything, also allow Leafblower under
+*Privacy & Security → Full Disk Access*.
 
 ### Build it yourself
 
@@ -49,6 +55,7 @@ sh install.sh --version 0.0.25
 
 git clone https://github.com/navopw/leafblower && cd leafblower
 ./build.sh && open build/Leafblower.app
+./build.sh --dmg    # for Apple silicon and Intel, packed as a disk image
 ```
 
 Your build is signed ad hoc, so macOS forgets granted permissions each time. Set `CODESIGN_IDENTITY` to a

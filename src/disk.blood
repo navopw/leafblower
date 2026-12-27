@@ -55,7 +55,7 @@ pub shareable extern service Sys {
     priv fn getattrlistbulk(fd: i32, want: AttrList, mut into: [u8], options: u64) -> i32 fails { std.os.Errno } = "getattrlistbulk"
 }
 
-/// `struct stat` as macOS on Apple silicon lays it out.
+/// `struct stat` as macOS lays it out, on Apple silicon and Intel alike.
 @repr(C)
 struct RawStat {
     dev: u32 = 0
