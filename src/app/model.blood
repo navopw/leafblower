@@ -359,6 +359,7 @@ priv fn App.finish_refresh(mut a: App) {
 
 /// Completes a deferred `Want.InsightPar` across CPU cores before the next frame renders.
 pub fn App.run_insight_par(mut a: App) needs { std.tasks.Tasks } {
+    if !(a.phase is .Ready) || a.tree.is_empty() { return }
     let need_insight = a.insight.folder != a.at || a.insight.is_stale || (a.tab is .Largest && a.insight_filter != a.filter)
     if need_insight {
         a.insight = a.tree.insight_par(a.at, a.filter)
@@ -369,7 +370,7 @@ pub fn App.run_insight_par(mut a: App) needs { std.tasks.Tasks } {
 
 /// Completes a deferred `Want.SearchPar` across CPU cores + SIMD before the next frame renders.
 pub fn App.run_search_par(mut a: App) needs { std.tasks.Tasks } {
-    if a.query.is_empty() || !(a.tab is .Found) { return }
+    if !(a.phase is .Ready) || a.tree.is_empty() || a.query.is_empty() || !(a.tab is .Found) { return }
     let trimmed = a.query.trim()
     let r = leafblower.tree.search_par(a.tree, a.at, a.query, FOUND)
     a.found = move r.ids

@@ -577,3 +577,54 @@ test "filter set on Contents still applies when switching to Largest, and narrow
         for id in a.rows { assert a.is_selected(id) }
     }
 }
+
+test "deferred parallel insight and search work when ready, and safely no-op after a rescan" {
+    provide { std.tasks.PoolTasks } {
+        let count: u64 = 66_000
+        let names = std.bytes.Bytes.with_capacity(count * 16)
+        names.push_str("big")
+        let t = leafblower.tree.Tree { root_path: "/big" }
+        t.nodes.reserve(count + 1)
+        t.nodes.push(leafblower.tree.Node { first: 1, count: count.to_u32(), bits: leafblower.tree.DIR, name_at: 0, name_len: 3 })
+        for i in 0..count {
+            let label = if i % 10 == 0 { "Module_$i.swift" } else { "blob_$i.bin" }
+            let at = names.len().to_u32()
+            names.push_str(label)
+            let k = if i % 10 == 0 { leafblower.kind.Kind.Code } else { leafblower.kind.Kind.Data }
+            t.nodes.push(leafblower.tree.Node { size: ((i * 31) % 5000) + 1, parent: 0, name_at: at, name_len: label.len().to_u16(), bits: leafblower.tree.kind_bits(k) })
+        }
+        t.names = move names
+        t.finish()
+
+        let a = App { home: "/big", w: 1200.0, h: 800.0, now_ns: 1, uses_par: true }
+        a.begin_scan("/big")
+        a.end_scan(.Ok(move t))
+        assert a.phase == .Ready && a.wants.len() == 1 && a.wants[0] is .InsightPar
+        a.wants.clear()
+        a.run_insight_par()
+        // Deferred InsightPar runs when switching to Largest with a new filter.
+        a.update(.Pick(.Largest))
+        assert a.wants.is_empty()
+        a.update(.Filter(.Code))
+        assert a.wants.len() == 1 && a.wants[0] is .InsightPar
+        a.run_insight_par()
+        assert a.rows.len() == leafblower.tree.LARGEST
+        // Deferred SearchPar runs on large trees when querying.
+        a.wants.clear()
+        a.update(.Query("module"))
+        assert a.wants.len() == 1 && a.wants[0] is .SearchPar
+        a.run_search_par()
+        assert a.found_total == 6_600 && !a.rows.is_empty()
+        // If a rescan starts in the same event batch as a queued InsightPar or SearchPar, both must no-op without panicking.
+        a.update(.Cancel)
+        a.update(.Pick(.Largest))
+        a.wants.clear()
+        a.update(.Filter(.Code))
+        assert a.wants.len() == 1 && a.wants[0] is .InsightPar
+        a.begin_scan("/big")
+        assert a.phase == .Scanning && a.tree.is_empty()
+        a.run_insight_par()
+        a.run_search_par()
+        assert a.phase == .Scanning && a.tree.is_empty() && a.rows.is_empty()
+    }
+}

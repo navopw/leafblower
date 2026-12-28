@@ -6,9 +6,9 @@
 /// is swapped for a link. Only the sealed system volume needs paths, for its links to the other one.
 namespace leafblower.scan
 
-/// Folder listings contend on locks in the file system. Six threads hit peak throughput on APFS
-/// without kernel VFS lock convoying while also keeping worker memory overhead low.
-const MAX_WORKERS: u64 = 6
+/// Folder listings contend on locks in the file system. Six threads are best while its cache holds
+/// everything, ten when it does not; eight is within 8% of both.
+const MAX_WORKERS: u64 = 8
 /// Folders this close to the root get a live total of their own.
 const LIVE_DEPTH: u32 = 2
 const LIVE_LIMIT: u64 = 4096
@@ -429,10 +429,10 @@ priv fn visit(mut w: Worker, shared: Shared, set: Setup, stop: std.sync.Atomic<b
     entered
 }
 
-/// Whether any firmlink in `firmlinks` lies inside `dir` (no trailing NUL).
+/// Whether any firmlink in `firmlinks` (or `/` special mounts) lies inside `dir` (no trailing NUL).
 priv fn may_hold_firmlink(dir: [u8], firmlinks: Vec<str>) -> bool {
-    if firmlinks.is_empty() { return false }
     if dir.len() == 1 && dir[0] == '/' { return true }
+    if firmlinks.is_empty() { return false }
     for link in firmlinks {
         let lb: [u8] = link
         if dir.len() < lb.len() && lb[..dir.len()].eq(dir) && lb[dir.len()] == '/' { return true }

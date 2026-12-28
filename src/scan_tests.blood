@@ -227,3 +227,43 @@ test "parallel SIMD search and parallel insight match single-threaded results on
         assert seq_i.rebuildable == par_i.rebuildable && seq_i.rebuildable_bytes == par_i.rebuildable_bytes
     }
 }
+
+test "root slash keeps firmlink guard active even when firmlinks list is empty" {
+    assert may_hold_firmlink(b"/", [])
+    assert !may_hold_firmlink(b"/Users", [])
+    assert may_hold_firmlink(b"/System", ["/System/Volumes/Data"])
+    assert !may_hold_firmlink(b"/System/Library", ["/System/Volumes/Data"])
+}
+
+test "serial insight breaks equal-size ties at the 200th largest file identically to parallel insight" {
+    provide { std.tasks.PoolTasks } {
+        // Two sibling folders where DFS pops `dir_b` (higher ids) before `dir_a` (lower ids),
+        // triggering truncation past LARGEST * 8 (1600) equal-size files.
+        let a_files: u64 = 1_000
+        let b_files: u64 = 65_000
+        let total = 3 + a_files + b_files
+        let names = std.bytes.Bytes.with_capacity(total * 8)
+        names.push_str("r")
+        let t = leafblower.tree.Tree { root_path: "/ties" }
+        t.nodes.reserve(total)
+        t.nodes.push(leafblower.tree.Node { first: 1, count: 2, bits: leafblower.tree.DIR, name_at: 0, name_len: 1 })
+        t.nodes.push(leafblower.tree.Node { parent: 0, first: 3, count: a_files.to_u32(), bits: leafblower.tree.DIR, name_at: 0, name_len: 1 })
+        t.nodes.push(leafblower.tree.Node { parent: 0, first: (3 + a_files).to_u32(), count: b_files.to_u32(), bits: leafblower.tree.DIR, name_at: 0, name_len: 1 })
+        let file_bits = leafblower.tree.kind_bits(.Data)
+        for _i in 0..a_files {
+            t.nodes.push(leafblower.tree.Node { size: 4096, parent: 1, name_at: 0, name_len: 1, bits: file_bits })
+        }
+        for _i in 0..b_files {
+            t.nodes.push(leafblower.tree.Node { size: 4096, parent: 2, name_at: 0, name_len: 1, bits: file_bits })
+        }
+        t.names = move names
+        t.finish()
+
+        let seq = t.insight(0, .None)
+        let par = t.insight_par(0, .None)
+        assert seq.largest.len() == leafblower.tree.LARGEST
+        assert seq.largest == par.largest
+        // Exact lowest-id 200 files must all come from `dir_a` (ids 3..203).
+        assert seq.largest[0] == 3 && seq.largest[leafblower.tree.LARGEST - 1] == 202
+    }
+}

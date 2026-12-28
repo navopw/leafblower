@@ -257,8 +257,9 @@ const PAR_MAX_WORKERS: u64 = 8
 /// With `only`, the largest files are those of that kind.
 pub fn Tree.insight(t: Tree, folder: u32, only: Option<leafblower.kind.Kind> = .None) -> Insight {
     let out = Insight { folder }
-    // Files at or above `floor` may be among the largest; it rises as better ones turn up.
+    // Files above `(floor, floor_id)` in `(size DESC, id ASC)` may be among the largest.
     let floor: u64 = 1
+    let floor_id: u32 = std.u32.MAX
     let wanted = if only is .Some(k) { k.index() } else { std.u64.MAX }
     if t.is_empty() { return out }
     // Carries whether an ancestor inside `folder` is already rebuildable, avoiding O(depth) parent walks.
@@ -280,12 +281,13 @@ pub fn Tree.insight(t: Tree, folder: u32, only: Option<leafblower.kind.Kind> = .
             let k = (n.bits >> KIND_SHIFT).to_u64()
             out.bytes[k] += n.size
             out.files[k] += 1
-            if n.size >= floor && (wanted == std.u64.MAX || wanted == k) {
+            if (n.size > floor || (n.size == floor && id < floor_id)) && (wanted == std.u64.MAX || wanted == k) {
                 out.largest.push(id)
                 if out.largest.len() >= LARGEST * 8 {
                     sort_by_size(t, mut out.largest)
                     out.largest.truncate(LARGEST)
-                    floor = t.node(out.largest[LARGEST - 1]).size + 1
+                    floor_id = out.largest[LARGEST - 1]
+                    floor = t.node(floor_id).size
                 }
             }
         }
@@ -310,7 +312,7 @@ pub fn Tree.insight_par(t: Tree, folder: u32, only: Option<leafblower.kind.Kind>
         let lo = 1 + (total * w) / workers
         let hi = 1 + (total * (w + 1)) / workers
         let part = Insight { folder: ROOT }
-        let floor: u64 = 1
+        let floor: u64 = 0
         for i in lo..hi {
             let n = t.nodes[i]
             let id = i.to_u32()
@@ -322,12 +324,12 @@ pub fn Tree.insight_par(t: Tree, folder: u32, only: Option<leafblower.kind.Kind>
             let k = (n.bits >> KIND_SHIFT).to_u64()
             part.bytes[k] += n.size
             part.files[k] += 1
-            if n.size >= floor && (wanted == std.u64.MAX || wanted == k) {
+            if n.size > floor && (wanted == std.u64.MAX || wanted == k) {
                 part.largest.push(id)
                 if part.largest.len() >= LARGEST * 8 {
                     sort_by_size(t, mut part.largest)
                     part.largest.truncate(LARGEST)
-                    floor = t.node(part.largest[LARGEST - 1]).size + 1
+                    floor = t.node(part.largest[LARGEST - 1]).size
                 }
             }
         }

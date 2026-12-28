@@ -210,3 +210,34 @@ test "streaming judge detects clones, hardlinks, nested repos, and reuses scratc
         assert v_multi.refused is .None && !v_multi.is_changed && v_multi.repositories == 2
     }
 }
+
+test "parallel streaming judge matches serial judge across nested subdirs, clones, repos, and edits" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        for d in 0..12u64 {
+            leafblower.disk.test_file(home, "big/sub_$d/a.txt", 4096)?
+            leafblower.disk.test_file(home, "big/sub_$d/nested/b.txt", 4096)?
+        }
+        leafblower.disk.test_file(home, "big/sub_0/orig.bin", 65_536)?
+        let _ = std.sys.Process.run(std.sys.Command { program: "/bin/cp", args: ["-c", "$home/big/sub_0/orig.bin", "$home/big/sub_0/copy.bin"], ..std.sys.command("/bin/cp") })?
+        leafblower.disk.test_file(home, "big/sub_2/.git/HEAD", 5)?
+        leafblower.disk.test_file(home, "big/sub_7/nested/.git/HEAD", 5)?
+        leafblower.disk.test_file(home, "big/sub_11/.git/HEAD", 5)?
+        let t = leafblower.scan.test_scan(home, home)
+        let it = item(t, leafblower.scan.test_find(t, "big"))
+        let v_seq = judge(it.clone(), home, Atomic.new(false))
+        let v_par = judge_with_workers(it.clone(), home, Atomic.new(false), 4)
+        assert v_par.refused is .None && !v_par.is_changed && v_par.is_changed == v_seq.is_changed
+        assert v_par.is_shared && v_par.is_shared == v_seq.is_shared
+        assert v_par.is_incomplete == v_seq.is_incomplete
+        assert v_par.repositories == 3 && v_par.repositories == v_seq.repositories
+        // Editing a file inside a deep subdir flips `is_changed` under parallel inspection too.
+        leafblower.disk.test_file(home, "big/sub_9/nested/added.txt", 10)?
+        let v_changed = judge_with_workers(it.clone(), home, Atomic.new(false), 4)
+        assert v_changed.refused is .None && v_changed.is_changed
+        // Pre-cancelled stop exits cleanly without hanging.
+        let _ = judge_with_workers(move it, home, Atomic.new(true), 4)
+    }
+}
