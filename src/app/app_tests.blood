@@ -546,3 +546,34 @@ test "both columns can be dragged, and stop where the map needs its room" {
         }
     }
 }
+
+test "filter set on Contents still applies when switching to Largest, and narrowing search works" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let a = test_app(leafblower.disk.test_root(tmp)?)?
+        // Filtering while on Contents skips immediate Largest rebuild, then catches up on Largest.
+        assert a.tab == .Contents
+        a.update(.Filter(.Archive))
+        a.update(.Pick(.Largest))
+        assert a.rows.len() == 1 && a.rows[0] == id_of(a, "big/deep/two.zip")
+        a.update(.Filter(.Archive))
+        assert a.rows.len() == 5
+        // Narrowing search uses subset path and widening falls back to full search.
+        a.update(.Query("o"))
+        let broad = a.found_total
+        assert broad >= 2
+        a.update(.Query("on"))
+        assert a.found_total == 2 && a.rows[0] == id_of(a, "big/one.mov")
+        a.update(.Query("one"))
+        assert a.found_total == 1 && a.rows[0] == id_of(a, "big/one.mov")
+        a.update(.Query("o"))
+        assert a.found_total == broad
+        // Bulk selection caches O(1) membership and exact outermost byte sum.
+        a.update(.Cancel)
+        a.update(.Pick(.Contents))
+        a.update(.All)
+        assert a.selected_bytes() == a.tree.node(0).size
+        for id in a.rows { assert a.is_selected(id) }
+    }
+}

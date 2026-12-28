@@ -120,20 +120,68 @@ fn button(l: Look, mut v: ui.View<Msg>, key: str, label: str, weight: Weight, hi
 }
 
 /// `text`, cut in the middle until it is at most `wide`, as the Finder does: names often differ only
-/// at their end.
+/// at their end. Uses proportional estimation + narrow galloping to cut probes and TextMeasureCache
+/// pressure in half while returning the exact widest fitting cut.
 fn fitted(mut v: ui.View<Msg>, text: str, wide: f32, f: ui.Font) -> str {
-    if v.measure_text(text, f) <= wide { return text.clone() }
+    let full = v.measure_text(text, f)
+    if full <= wide { return text.clone() }
+    let half = text.len() / 2
+    if wide <= 0.0 || half <= 1 { return "…" }
+    let est = ((text.len().to_f32() * (wide / full)) * 0.48).to_u64()
+    let probe = std.num.clamp(est, 1u64, half - 1)
     let best: str = "…"
     let lo: u64 = 1
-    let hi = text.len() / 2
+    let hi = half
+    let first = cut_middle(text, probe)
+    if v.measure_text(first, f) <= wide {
+        best = move first
+        lo = probe + 1
+        let step: u64 = 2
+        while lo < hi {
+            let at = std.num.min(lo + step - 1, hi - 1)
+            let s = cut_middle(text, at)
+            if v.measure_text(s, f) <= wide {
+                best = move s
+                lo = at + 1
+                step *= 2
+            } else {
+                hi = at
+                break
+            }
+        }
+    } else {
+        hi = probe
+        let step: u64 = 2
+        while hi > lo {
+            let at = if hi > step { hi - step } else { 1 }
+            let s = cut_middle(text, at)
+            if v.measure_text(s, f) <= wide {
+                best = move s
+                lo = at + 1
+                break
+            } else {
+                hi = at
+                step *= 2
+            }
+        }
+    }
     while lo < hi {
         let keep = (lo + hi) / 2
-        let head: str = text[..text.floor_char_boundary(keep)]
-        let tail: str = text[text.floor_char_boundary(text.len() - keep)..]
-        let s = "$head…$tail"
-        if v.measure_text(s, f) <= wide { best = s; lo = keep + 1 } else { hi = keep }
+        let s = cut_middle(text, keep)
+        if v.measure_text(s, f) <= wide { best = move s; lo = keep + 1 } else { hi = keep }
     }
     best
+}
+
+priv fn cut_middle(text: str, keep: u64) -> str {
+    let h_end = text.floor_char_boundary(keep)
+    let t_start = text.floor_char_boundary(text.len() - keep)
+    let b: [u8] = text
+    let out = std.bytes.Bytes.with_capacity(h_end + 3 + (b.len() - t_start))
+    out.push_bytes(b[..h_end])
+    out.push_str("…")
+    out.push_bytes(b[t_start..])
+    (try std.bytes.Bytes.into_str(move out)).ok() ?? "…"
 }
 
 // ---- Sidebar
@@ -373,13 +421,14 @@ fn map(a: App, l: Look, mut v: ui.View<Msg>) {
             v.spacer("fill", .Fill, .Fill)
         }
     }
-    v.on_input { move e => map_input(e) }
+    let is_zooming = !(a.zoom is .None)
+    v.on_input { move e => map_input(is_zooming, e) }
     v.describe_image("Map of ${if a.tree.is_empty() { "" } else { a.tree.name(a.at) }}. The list next to it has the same items.")
 }
 
-fn map_input(e: ui.InputEvent) -> ui.Reply<Msg> {
+fn map_input(is_zooming: bool, e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
-        .Move => .Send(.MapMove { x: e.x, y: e.y })
+        .Move => if is_zooming { .Pass } else { .Send(.MapMove { x: e.x, y: e.y }) }
         .Leave => .Send(.MapLeave)
         .Down { button, clicks } => match button {
             .Left => .Send(.MapDown { x: e.x, y: e.y, right: e.mods.ctrl, clicks, add: e.mods.cmd || e.mods.shift })
@@ -506,7 +555,8 @@ fn list(a: App, l: Look, mut v: ui.View<Msg>) {
     v.row("list", ui.Box { w: .Fixed(a.list_width()), h: .Fill }) { v =>
         v.row("edge", ui.Box { w: .Fixed(GRIP), h: .Fill, style: grip(l, mut v) }) { v => upright(l, mut v, "line") }
         v.on_drag { e => if e.kind is .Start | .Move { .Some(.ListEdge(e.x + e.rect.x - e.start_x)) } else { .None } }
-        v.col("panel", ui.Box { w: .Fill, h: .Fill }) { v =>
+        // Memoized on list inputs so map hover, zoom animations, and bar updates skip all 250 rows.
+        v.col_rev("panel", a.list_rev(), ui.Box { w: .Fill, h: .Fill }) { v =>
             if a.tab is .Found { found(a, l, mut v) } else { tabs(a, l, mut v) }
             if a.tab is .Rebuildable { rebuildable(a, l, mut v) }
             rows(a, l, mut v)
@@ -564,11 +614,47 @@ fn rebuildable(a: App, l: Look, mut v: ui.View<Msg>) {
     }
 }
 
+/// Pre-interned styles hoisted out of the 250-row loop.
+struct RowStyles {
+    plain: ui.StyleId
+    hover: ui.StyleId
+    picked: ui.StyleId
+    big: ui.StyleId
+    big_font: ui.Font
+    small_plain: ui.StyleId
+    small_picked: ui.StyleId
+    small_font: ui.Font
+    fig_plain: ui.StyleId
+    fig_picked: ui.StyleId
+    fig_font: ui.Font
+    picked_faint: ui.Color
+}
+
 fn rows(a: App, l: Look, mut v: ui.View<Msg>) {
+    let picked_bg = ui.Color.over_srgb(l.bg, l.accent, if l.is_dark { 0.40 } else { 0.20 })
+    let (p_quiet, p_faint) = (ui.Color.over_srgb(picked_bg, l.text, 0.86), ui.Color.over_srgb(picked_bg, l.text, 0.80))
+    let pad = ui.Insets { left: 6.0, top: 0.0, right: 7.0, bottom: 0.0, specified: true }
+    let big_ink = l.ink(BODY, ui.FACE_REGULAR, l.text)
+    let small_ink = l.ink(SMALL, ui.FACE_REGULAR, l.faint)
+    let fig_ink = l.figures(l.quiet)
+    let rs = RowStyles {
+        plain: v.style(ui.Style { radius: CORNER, bg: .Some(ui.Color.clear()), pad })
+        hover: v.style(ui.Style { radius: CORNER, bg: .Some(l.hover), pad })
+        picked: v.style(ui.Style { radius: CORNER, bg: .Some(picked_bg), pad })
+        big: v.style(big_ink)
+        big_font: big_ink.font
+        small_plain: v.style(small_ink)
+        small_picked: v.style(l.ink(SMALL, ui.FACE_REGULAR, p_faint))
+        small_font: small_ink.font
+        fig_plain: v.style(fig_ink)
+        fig_picked: v.style(l.figures(p_quiet))
+        fig_font: fig_ink.font
+        picked_faint: p_faint
+    }
     // The arrow keys can leave the visible part; a scroll area keeps its place by its name.
     v.scroll("rows-${a.at}-${tab_index(a.tab)}", ui.Box { w: .Fill, h: .Fill, gap: 1.0, style: v.style(ui.Style { pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 6.0, specified: true } }) }) { v =>
         if a.tab is .Largest && a.rows.is_empty() { v.text("none", "No files of this kind here", v.style(ui.Style { pad: ui.Insets.all(8.0), ..l.ink(DETAIL, ui.FACE_REGULAR, l.quiet) })) }
-        for id in a.rows { row(a, l, mut v, id) }
+        for i in 0..a.rows.len() { row(a, l, rs, mut v, i, a.rows[i]) }
         if a.rows_total > a.rows.len() {
             v.text("more", "and ${leafblower.format.count(a.rows_total - a.rows.len())} smaller", v.style(ui.Style { pad: ui.Insets.all(8.0), ..l.ink(DETAIL, ui.FACE_REGULAR, l.faint) }))
         }
@@ -581,46 +667,45 @@ const ROW: f32 = 30.0
 /// Rows that also say where the item is.
 const TALL_ROW: f32 = 46.0
 
-fn row(a: App, l: Look, mut v: ui.View<Msg>, id: u32) {
+fn row(a: App, l: Look, rs: RowStyles, mut v: ui.View<Msg>, ix: u64, id: u32) {
     let n = a.tree.node(id)
     let is_picked = a.is_selected(id)
-    let picked_bg = ui.Color.over_srgb(l.bg, l.accent, if l.is_dark { 0.40 } else { 0.20 })
-    let (quiet, faint) = if is_picked { (ui.Color.over_srgb(picked_bg, l.text, 0.86), ui.Color.over_srgb(picked_bg, l.text, 0.80)) } else { (l.quiet, l.faint) }
-    let bg = if is_picked { picked_bg } else if a.hover == .Some(id) { l.hover } else { ui.Color.clear() }
-    let st = v.style(ui.Style { radius: CORNER, bg: .Some(bg), pad: ui.Insets { left: 6.0, top: 0.0, right: 7.0, bottom: 0.0, specified: true } })
-    v.row_at("row", id.to_u64(), ui.Box { h: .Fixed(if a.tab is .Contents { ROW } else { TALL_ROW }), gap: 7.0, align: .Center, style: st }) { v =>
+    let is_hovered = a.hover == .Some(id)
+    let faint = if is_picked { rs.picked_faint } else { l.faint }
+    let st = if is_picked { rs.picked } else if is_hovered { rs.hover } else { rs.plain }
+    let show_where = !(a.tab is .Contents)
+    let has_cache = ix < a.row_names.len() && ix < a.row_sizes.len() && (!show_where || ix < a.row_places.len())
+    v.row_at("row", id.to_u64(), ui.Box { h: .Fixed(if show_where { TALL_ROW } else { ROW }), gap: 7.0, align: .Center, style: st }) { v =>
         // The colour the item has on the map.
         symbol(mut v, "icon", if n.is_dir() { "folder.fill" } else { kind_symbol(n) }, 20.0, 14.0, if n.is_dir() { faint } else { ui.Color.over_srgb(l.kind(n.kind()), l.text, if l.is_dark { 0.45 } else { 0.0 }) })
-        let size = leafblower.format.size(n.size)
-        let size_ink = l.figures(quiet)
+        let size_w = if v.is_probe { 0.0 } else if has_cache { v.measure_text(a.row_sizes[ix], rs.fig_font) } else { v.measure_text(leafblower.format.size(n.size), rs.fig_font) }
         // The strip, the padding on both sides, the icon and two gaps.
-        let wide = a.list_width() - GRIP - 6.0 - 13.0 - 20.0 - 14.0 - v.measure_text(size, size_ink.font) - 1.0
+        let wide = a.list_width() - GRIP - 6.0 - 13.0 - 20.0 - 14.0 - size_w - 1.0
         v.col("text", ui.Box { w: .Fill }) { v =>
-            // One line high, whatever is in it.
-            let (big, small) = (l.ink(BODY, ui.FACE_REGULAR, l.text), l.ink(SMALL, ui.FACE_REGULAR, faint))
-            v.text_box("name", fitted(mut v, a.tree.name(id), wide, big.font), .Fill, .Fixed(18.0), v.style(big))
-            if !(a.tab is .Contents) { v.text_box("where", fitted(mut v, place_of(a, id), wide, small.font), .Fill, .Fixed(17.0), v.style(small)) }
+            // One line high, whatever is in it; probes skip text measurement and truncation.
+            if v.is_probe {
+                v.text_box("name", if has_cache { a.row_names[ix].clone() } else { a.tree.name(id) }, .Fill, .Fixed(18.0), rs.big)
+                if show_where {
+                    v.text_box("where", if has_cache { a.row_places[ix].clone() } else { row_place(a.tree, a.at, id) }, .Fill, .Fixed(17.0), if is_picked { rs.small_picked } else { rs.small_plain })
+                }
+            } else {
+                let name_txt = if has_cache { fitted(mut v, a.row_names[ix], wide, rs.big_font) } else { fitted(mut v, a.tree.name(id), wide, rs.big_font) }
+                v.text_box("name", name_txt, .Fill, .Fixed(18.0), rs.big)
+                if show_where {
+                    let place_txt = if has_cache { fitted(mut v, a.row_places[ix], wide, rs.small_font) } else { fitted(mut v, row_place(a.tree, a.at, id), wide, rs.small_font) }
+                    v.text_box("where", place_txt, .Fill, .Fixed(17.0), if is_picked { rs.small_picked } else { rs.small_plain })
+                }
+            }
         }
-        v.text("size", size, v.style(size_ink))
+        if has_cache {
+            v.text("size", a.row_sizes[ix], if is_picked { rs.fig_picked } else { rs.fig_plain })
+        } else {
+            v.text("size", leafblower.format.size(n.size), if is_picked { rs.fig_picked } else { rs.fig_plain })
+        }
     }
     if a.phase != .Ready { return }
-    v.on_input { move e => row_input(id, e) }
+    v.on_input { move e => row_input(id, is_hovered, e) }
     v.describe(if is_picked { ui.SELECTABLE | ui.SELECTED } else { ui.SELECTABLE }, "")
-}
-
-/// The folder an item is in, seen from the current one.
-fn place_of(a: App, id: u32) -> str {
-    let chain = a.tree.ancestry(id)
-    let out: str = ""
-    let is_below = false
-    for i in 0..chain.len() - 1 {
-        if is_below {
-            if !out.is_empty() { out.push(" › ") }
-            out.push(a.tree.name(chain[i]))
-        }
-        if chain[i] == a.at { is_below = true }
-    }
-    if out.is_empty() { "in this folder" } else { out }
 }
 
 fn kind_symbol(n: leafblower.tree.Node) -> str {
@@ -636,9 +721,9 @@ fn kind_symbol(n: leafblower.tree.Node) -> str {
     }
 }
 
-fn row_input(id: u32, e: ui.InputEvent) -> ui.Reply<Msg> {
+fn row_input(id: u32, is_hovered: bool, e: ui.InputEvent) -> ui.Reply<Msg> {
     match e.kind {
-        .Move => .Send(.RowHover(id))
+        .Move => if is_hovered { .Pass } else { .Send(.RowHover(id)) }
         .Leave => .Send(.MapLeave)
         .Down { button, clicks } => match button {
             .Left => .Send(.RowDown { id, right: e.mods.ctrl, clicks, add: e.mods.cmd, range: e.mods.shift })

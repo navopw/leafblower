@@ -24,6 +24,9 @@ pub enum Want {
     PrivacySettings
     FocusSearch
     LeaveSearch
+    /// Runs `search_par` / `insight_par` in `Desk.fulfil` before the next frame on huge trees.
+    SearchPar
+    InsightPar
 }
 
 @derive(Eq)
@@ -153,13 +156,30 @@ pub struct App {
     pub anchor: u32 = 0
 
     pub insight: leafblower.tree.Insight = leafblower.tree.Insight {}
+    pub insight_filter: Option<leafblower.kind.Kind> = .None
     pub tab: Tab = .Contents
     pub rows: Vec<u32> = []
     pub rows_total: u64 = 0
+    /// Precomputed display strings for `rows`, rebuilt only in `refresh` / `show_progress`.
+    pub row_names: Vec<str> = []
+    pub row_places: Vec<str> = []
+    pub row_sizes: Vec<str> = []
+    pub rows_set: Set<u32> = Set.new<u32>()
+    pub rows_rev: u64 = 0
     pub filter: Option<leafblower.kind.Kind> = .None
     pub query: str = ""
+    pub last_query: str = ""
     pub found: Vec<u32> = []
     pub found_total: u64 = 0
+    /// O(1) selection lookup and cached outermost byte total; guarded so direct edits to `selection` stay exact.
+    pub selected_set: Set<u32> = Set.new<u32>()
+    pub selected_bytes_cache: u64 = 0
+    pub sel_sync_len: u64 = 0
+    pub sel_sync_first: u32 = 0
+    pub sel_sync_last: u32 = 0
+    pub sel_sync_scan: u64 = 0
+    pub sel_sync_removed: u32 = 0
+    pub sel_rev: u64 = 0
     pub shows_places: bool = true
     pub shows_list: bool = true
     /// The list only came out for a search, and goes away with it.
@@ -177,6 +197,8 @@ pub struct App {
     pub toast: Option<Toast> = .None
     pub trashed: Vec<Batch> = []
     pub wants: Vec<Want> = []
+    /// Enabled by the live window loop so multi-million-node searches/insights run across CPU cores in `Desk.fulfil`.
+    pub uses_par: bool = false
 }
 
 /// Where the map begins, which is how wide the sidebar is right now.
@@ -195,19 +217,80 @@ pub fn App.map(a: App) -> leafblower.layout.Rect {
     }
 }
 
-pub fn App.is_selected(a: App, id: u32) -> bool { a.selection.contains(id) }
+priv fn App.sel_cache_valid(a: App) -> bool {
+    let n = a.selection.len()
+    n == a.sel_sync_len && a.scan == a.sel_sync_scan && a.tree.removed == a.sel_sync_removed
+        && (n == 0 || (a.selection[0] == a.sel_sync_first && a.selection[n - 1] == a.sel_sync_last))
+}
+
+priv fn App.sync_selection(mut a: App) {
+    a.selected_set.clear()
+    let n = a.selection.len()
+    for id in a.selection { let _ = a.selected_set.insert(id) }
+    if n == 0 {
+        a.selected_bytes_cache = 0
+    } else if n == 1 {
+        let id = a.selection[0]
+        a.selected_bytes_cache = if id != 0 && a.tree.exists(id) { a.tree.node(id).size } else { 0 }
+    } else {
+        let sum: u64 = 0
+        for id in leafblower.trash.outermost(a.tree, a.selection) { sum += a.tree.node(id).size }
+        a.selected_bytes_cache = sum
+    }
+    a.sel_sync_len = n
+    a.sel_sync_first = if n > 0 { a.selection[0] } else { 0 }
+    a.sel_sync_last = if n > 0 { a.selection[n - 1] } else { 0 }
+    a.sel_sync_scan = a.scan
+    a.sel_sync_removed = a.tree.removed
+    a.sel_rev += 1
+}
+
+pub fn App.is_selected(a: App, id: u32) -> bool {
+    if a.selection.len() <= 8 { return a.selection.contains(id) }
+    if a.sel_cache_valid() { return a.selected_set.contains(id) }
+    a.selection.contains(id)
+}
 
 pub fn App.selected_bytes(a: App) -> u64 {
+    let n = a.selection.len()
+    if n == 0 { return 0 }
+    if n == 1 {
+        let id = a.selection[0]
+        return if id != 0 && a.tree.exists(id) { a.tree.node(id).size } else { 0 }
+    }
+    if a.sel_cache_valid() { return a.selected_bytes_cache }
     let sum: u64 = 0
     for id in leafblower.trash.outermost(a.tree, a.selection) { sum += a.tree.node(id).size }
     sum
 }
 
+/// Revision stamp covering every input that affects the right-hand list panel.
+@overflow(wrap)
+pub fn App.list_rev(a: App) -> u64 {
+    let h: u64 = a.rows_rev * 0x9e3779b97f4a7c15
+    h = (h ^ a.sel_rev) * 0x9e3779b97f4a7c15
+    h = (h ^ a.list_width().to_bits().to_u64()) * 0x9e3779b97f4a7c15
+    let flags: u64 = (if a.is_dark { 1u64 } else { 0 }) | (if a.is_glass { 2u64 } else { 0 }) | ((if a.phase == .Ready { 1u64 } else { 0 }) << 2)
+    h = (h ^ flags) * 0x9e3779b97f4a7c15
+    let sn = a.selection.len()
+    h = (h ^ sn) * 0x9e3779b97f4a7c15
+    if sn > 0 { h = (h ^ a.selection[0].to_u64() ^ (a.selection[sn - 1].to_u64() << 32)) * 0x9e3779b97f4a7c15 }
+    // Only invalidate the list when the hovered item is actually one of its rows.
+    let list_hover: u64 = if a.hover is .Some(id) && a.rows_set.contains(id) { id.to_u64() + 1 } else { 0 }
+    h = (h ^ list_hover) * 0x9e3779b97f4a7c15
+    h ^ (h >> 32)
+}
+
 /// Lays out the map again: after a resize, a move or a change.
 pub fn App.relayout(mut a: App) {
     let m = a.map()
+    let bounds = leafblower.layout.Rect { w: m.w + leafblower.layout.GAP, h: m.h + leafblower.layout.GAP }
     // Every tile leaves a gap at its right and bottom; the last one falls outside.
-    a.tiles = leafblower.layout.layout(a.tree, a.at, leafblower.layout.Rect { w: m.w + leafblower.layout.GAP, h: m.h + leafblower.layout.GAP })
+    if a.tiles.is_empty() {
+        a.tiles = leafblower.layout.layout(a.tree, a.at, bounds)
+    } else {
+        leafblower.layout.layout_into(a.tree, a.at, bounds, mut a.tiles)
+    }
     a.redim()
 }
 
@@ -248,7 +331,19 @@ priv fn dimmed(a: App, tiles: Vec<leafblower.layout.Tile>) -> Vec<bool> {
 
 /// Gathers what the list shows.
 pub fn App.refresh(mut a: App) {
-    if a.insight.folder != a.at || a.insight.is_stale { a.insight = a.tree.insight(a.at, a.filter) }
+    let need_insight = a.insight.folder != a.at || a.insight.is_stale || (a.tab is .Largest && a.insight_filter != a.filter)
+    if need_insight {
+        if a.uses_par && a.at == 0 && a.tree.removed == 0 && a.tree.len() >= leafblower.tree.PAR_MIN {
+            a.wants.push(.InsightPar)
+            return
+        }
+        a.insight = a.tree.insight(a.at, a.filter)
+        a.insight_filter = a.filter
+    }
+    a.finish_refresh()
+}
+
+priv fn App.finish_refresh(mut a: App) {
     let all: Vec<u32> = match a.tab {
         .Contents => a.tree.children_by_size(a.at, 0)
         .Largest => a.insight.largest.clone()
@@ -258,7 +353,65 @@ pub fn App.refresh(mut a: App) {
     a.rows_total = if a.tab is .Found { a.found_total } else { all.len() }
     all.truncate(ROWS)
     a.rows = move all
+    a.cache_rows()
     a.redim()
+}
+
+/// Completes a deferred `Want.InsightPar` across CPU cores before the next frame renders.
+pub fn App.run_insight_par(mut a: App) needs { std.tasks.Tasks } {
+    let need_insight = a.insight.folder != a.at || a.insight.is_stale || (a.tab is .Largest && a.insight_filter != a.filter)
+    if need_insight {
+        a.insight = a.tree.insight_par(a.at, a.filter)
+        a.insight_filter = a.filter
+    }
+    a.finish_refresh()
+}
+
+/// Completes a deferred `Want.SearchPar` across CPU cores + SIMD before the next frame renders.
+pub fn App.run_search_par(mut a: App) needs { std.tasks.Tasks } {
+    if a.query.is_empty() || !(a.tab is .Found) { return }
+    let trimmed = a.query.trim()
+    let r = leafblower.tree.search_par(a.tree, a.at, a.query, FOUND)
+    a.found = move r.ids
+    a.found_total = r.total
+    a.last_query = trimmed.clone()
+    a.finish_refresh()
+}
+
+/// Precomputes row names, formatted sizes, and relative folders once per list update instead of
+/// per frame during hover/zoom/scroll draws.
+priv fn App.cache_rows(mut a: App) {
+    let n = a.rows.len()
+    a.row_names.clear()
+    a.row_places.clear()
+    a.row_sizes.clear()
+    a.rows_set.clear()
+    a.row_names.reserve(n)
+    a.row_sizes.reserve(n)
+    let want_place = !(a.tab is .Contents)
+    if want_place { a.row_places.reserve(n) }
+    for id in a.rows {
+        let _ = a.rows_set.insert(id)
+        a.row_names.push(a.tree.name(id))
+        a.row_sizes.push(leafblower.format.size(a.tree.node(id).size))
+        if want_place { a.row_places.push(row_place(a.tree, a.at, id)) }
+    }
+    a.rows_rev += 1
+}
+
+/// The folder an item is in, seen from `folder`.
+pub fn row_place(t: leafblower.tree.Tree, folder: u32, id: u32) -> str {
+    let chain = t.ancestry(id)
+    let out = std.bytes.Bytes.new()
+    let is_below = false
+    for i in 0..chain.len() - 1 {
+        if is_below {
+            if !out.is_empty() { out.push_str(" › ") }
+            out.push_str(t.name(chain[i]))
+        }
+        if chain[i] == folder { is_below = true }
+    }
+    if out.is_empty() { "in this folder" } else { (try std.bytes.Bytes.into_str(move out)).ok() ?? "in this folder" }
 }
 
 /// Shows another folder. `App.back` and `App.forward` are up to the caller.
@@ -275,6 +428,8 @@ priv fn App.show(mut a: App, id: u32) {
     let kept: Vec<u32> = []
     for s in a.selection { if s != id && a.tree.is_inside(s, id) { kept.push(s) } }
     a.selection = move kept
+    a.sync_selection()
+    a.last_query = ""
     a.relayout()
     let tile: Option<leafblower.layout.Rect> = if is_in { tile_around(a.tree, old, id) } else if is_out { tile_around(a.tree, a.tiles, was) } else { .None }
     a.zoom = .None
@@ -334,11 +489,13 @@ priv fn App.select(mut a: App, id: u32, add: bool) {
     a.anchor = id
     if !add {
         a.selection = [id]
+        a.sync_selection()
         return
     }
     let before = a.selection.len()
     a.selection.retain { x => x != id }
     if a.selection.len() == before { a.selection.push(id) }
+    a.sync_selection()
 }
 
 priv fn App.select_range(mut a: App, to: u32) {
@@ -353,6 +510,7 @@ priv fn App.select_range(mut a: App, to: u32) {
             let (lo, hi) = if x < y { (x, y) } else { (y, x) }
             a.selection.clear()
             for i in lo..hi + 1 { a.selection.push(a.rows[i]) }
+            a.sync_selection()
             return
         }
     }
@@ -361,9 +519,40 @@ priv fn App.select_range(mut a: App, to: u32) {
 
 /// Finds names in the current folder that contain the query, biggest first.
 pub fn App.search(mut a: App) {
-    let r = leafblower.tree.search(a.tree, a.at, a.query, FOUND)
+    let trimmed = a.query.trim()
+    // When the prior result set was complete (`found_total <= FOUND`) and the user refined it
+    // (e.g. "foo" -> "foob"), filtering the <=250 cached IDs avoids rescanning millions of nodes.
+    let can_refine = !a.last_query.is_empty() && a.found_total <= FOUND && !trimmed.is_empty()
+        && contains_ascii_ci(trimmed, a.last_query)
+    if !can_refine && a.uses_par && a.at == 0 && a.tree.removed == 0 && a.tree.len() >= leafblower.tree.PAR_MIN {
+        a.wants.push(.SearchPar)
+        return
+    }
+    let r = if can_refine {
+        leafblower.tree.search_subset(a.tree, a.found, a.query)
+    } else {
+        leafblower.tree.search(a.tree, a.at, a.query, FOUND)
+    }
     a.found = move r.ids
     a.found_total = r.total
+    a.last_query = trimmed.clone()
+}
+
+priv fn contains_ascii_ci(hay: [u8], needle: [u8]) -> bool {
+    if needle.len() == 0 || hay.len() < needle.len() { return false }
+    for i in 0..hay.len() - needle.len() + 1 {
+        let k: u64 = 0
+        while k < needle.len() {
+            let a = hay[i + k]
+            let b = needle[k]
+            let la = if a >= 'A' && a <= 'Z' { a | 0x20 } else { a }
+            let lb = if b >= 'A' && b <= 'Z' { b | 0x20 } else { b }
+            if la != lb { break }
+            k += 1
+        }
+        if k == needle.len() { return true }
+    }
+    false
 }
 
 /// Items an action applies to: the selection, biggest first.
@@ -421,6 +610,7 @@ priv fn App.cancel(mut a: App) {
         a.set_filter(.None)
     } else if !a.selection.is_empty() {
         a.selection.clear()
+        a.sync_selection()
     } else {
         a.toast = .None
     }
@@ -433,7 +623,8 @@ priv fn App.take_verdicts(mut a: App) -> Vec<leafblower.trash.Verdict> {
 
 priv fn App.set_filter(mut a: App, k: Option<leafblower.kind.Kind>) {
     a.filter = k
-    a.insight.is_stale = true
+    // Only the Largest list depends on `filter`; Contents and Rebuildable only need map redimming.
+    if a.tab is .Largest { a.insight.is_stale = true }
     a.refresh()
 }
 
@@ -443,6 +634,7 @@ priv fn App.set_query(mut a: App, move q: str) {
     if a.query.is_empty() {
         a.found.clear()
         a.found_total = 0
+        a.last_query = ""
         if a.tab is .Found { a.tab = a.tab_before }
         if a.is_list_lent {
             a.shows_list = false
@@ -523,12 +715,12 @@ priv fn App.browse(mut a: App, move msg: Msg) {
         .MapDown { x, y, right, clicks, add } => {
             let hit = leafblower.layout.hit(a.tiles, x, y)
             let .Some(i) = hit else {
-                if !add { a.selection.clear() }
+                if !add { a.selection.clear(); a.sync_selection() }
                 return
             }
             let tile = a.tiles[i]
             if tile.shape is .Rest(_) {
-                if clicks == 2 { a.go(tile.id) } else if !add { a.selection.clear() }
+                if clicks == 2 { a.go(tile.id) } else if !add { a.selection.clear(); a.sync_selection() }
                 return
             }
             a.press(tile.id, right, clicks, add)
@@ -547,6 +739,7 @@ priv fn App.browse(mut a: App, move msg: Msg) {
         .All => if !a.rows.is_empty() {
             a.selection = a.rows.clone()
             a.anchor = a.rows[0]
+            a.sync_selection()
         }
         _ => {}
     }
@@ -613,7 +806,7 @@ priv fn App.ready_command(mut a: App, c: leafblower.mac.Command) {
         .Enter => if a.selection.len() == 1 { a.enter(a.selection[0]) }
         .ZoomIn => if a.hover is .Some(id) { a.go(step_towards(a.tree, a.at, id)) }
         .Find => a.wants.push(.FocusSearch)
-        .Clear => a.selection.clear()
+        .Clear => { a.selection.clear(); a.sync_selection() }
         _ => {}
     }
 }
@@ -650,11 +843,19 @@ priv fn App.forget(mut a: App) {
     a.zoom = .None
     a.hover = .None
     a.selection.clear()
+    a.sync_selection()
     a.rows.clear()
+    a.row_names.clear()
+    a.row_places.clear()
+    a.row_sizes.clear()
+    a.rows_set.clear()
+    a.rows_rev += 1
     a.rows_total = 0
     a.found.clear()
     a.query = ""
+    a.last_query = ""
     a.filter = .None
+    a.insight_filter = .None
     a.tab = .Contents
     a.tab_before = .Contents
     if a.is_list_lent { a.shows_list = false }
@@ -684,17 +885,24 @@ pub fn App.show_progress(mut a: App, move t: leafblower.scan.Totals) {
         a.rows.truncate(ROWS)
     }
     a.rows_total = a.rows.len()
+    a.cache_rows()
     a.relayout()
 }
 
 pub fn App.end_scan(mut a: App, move r: Result<leafblower.tree.Tree, leafblower.scan.Failure>) {
+    a.end_scan_with(move r, leafblower.tree.Insight { is_stale: true })
+}
+
+/// Like `end_scan`, adopting a root `Insight` already computed on the background scan thread.
+pub fn App.end_scan_with(mut a: App, move r: Result<leafblower.tree.Tree, leafblower.scan.Failure>, move precomputed: leafblower.tree.Insight) {
     a.forget()
     a.scan_took_ns = a.now_ns - a.scan_since_ns
     match move r {
         .Ok(t) => {
             a.tree = move t
             a.phase = .Ready
-            a.insight.is_stale = true
+            a.insight = move precomputed
+            a.insight_filter = .None
             a.relayout()
             a.refresh()
         }
@@ -743,6 +951,7 @@ pub fn App.put_back(mut a: App, scan: u64, ids: Vec<u32>, failed: Vec<str>) {
         a.settle()
         a.selection.clear()
         for id in ids { if a.tree.is_inside(id, a.at) { a.selection.push(id) } }
+        a.sync_selection()
     }
     let hint = if is_here { "" } else { " Scan again to see it here." }
     let text = if failed.is_empty() { "Put back ${leafblower.format.items(ids.len())}.$hint" } else { "${failed.len()} could not be put back. ${failed[0]}" }
@@ -758,10 +967,12 @@ priv fn App.settle(mut a: App) {
     let kept: Vec<u32> = []
     for id in a.selection { if a.tree.exists(id) { kept.push(id) } }
     a.selection = move kept
+    a.sync_selection()
     a.hover = .None
     a.zoom = .None
     while !a.tree.exists(a.at) { a.at = a.tree.node(a.at).parent }
     a.insight.is_stale = true
+    a.last_query = ""
     if a.tab is .Found { a.search() }
     a.relayout()
     a.refresh()

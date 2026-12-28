@@ -168,3 +168,62 @@ test "a path leads to its item, and to nothing outside the scan" {
     t.root_path = "/"
     assert t.find(std.bytes.of_str("/")) == .Some(0) && t.find(std.bytes.of_str("/cc")) == .Some(2)
 }
+
+test "search breaks equal-size ties by id and subset search narrows accurately" {
+    let names = std.bytes.Bytes.new()
+    names.push_str("root")
+    let t = leafblower.tree.Tree { root_path: "/r" }
+    t.nodes.push(leafblower.tree.Node { first: 1, count: 600, bits: leafblower.tree.DIR, name_at: 0, name_len: 4 })
+    for i in 0..600u64 {
+        let label = if i % 3 == 0 { "alpha-$i.txt" } else { "beta-$i.txt" }
+        let at = names.len().to_u32()
+        names.push_str(label)
+        t.nodes.push(leafblower.tree.Node { size: 4096, parent: 0, name_at: at, name_len: label.len().to_u16() })
+    }
+    t.names = move names
+    let before = std.perf.heap_allocs()
+    t.finish()
+    // Zero-allocation reverse directory aggregation.
+    assert std.perf.heap_allocs() == before
+    assert t.node(0).size == 600 * 4096
+    let found = leafblower.tree.search(t, 0, "a", 20)
+    assert found.total == 600 && found.ids.len() == 20
+    // Lowest IDs win when all sizes are equal (4096).
+    for i in 0..20u64 { assert found.ids[i] == (i + 1).to_u32() }
+    let alphas = leafblower.tree.search(t, 0, "alpha", 250)
+    assert alphas.total == 200 && alphas.ids.len() == 200
+    let sub = leafblower.tree.search_subset(t, alphas.ids, "alpha-30")
+    assert sub.total == leafblower.tree.search(t, 0, "alpha-30", 250).total && sub.total > 0
+}
+
+test "parallel SIMD search and parallel insight match single-threaded results on large trees" {
+    provide { std.tasks.PoolTasks } {
+        let count: u64 = 70_000
+        let names = std.bytes.Bytes.with_capacity(count * 24)
+        names.push_str("root")
+        let t = leafblower.tree.Tree { root_path: "/big" }
+        t.nodes.reserve(count + 1)
+        t.nodes.push(leafblower.tree.Node { first: 1, count: count.to_u32(), bits: leafblower.tree.DIR, name_at: 0, name_len: 4 })
+        for i in 0..count {
+            let label = if i % 7 == 0 { "very_long_ModuleName_Record_$i.Swift" } else { "ordinary_file_entry_$i.dat" }
+            let at = names.len().to_u32()
+            names.push_str(label)
+            let k = if i % 7 == 0 { leafblower.kind.Kind.Code } else { leafblower.kind.Kind.Data }
+            let bits = leafblower.tree.kind_bits(k) | (if i % 5000 == 1 { leafblower.tree.REBUILDABLE } else { 0u16 })
+            t.nodes.push(leafblower.tree.Node { size: ((i * 97) % 10_000) + 1, parent: 0, name_at: at, name_len: label.len().to_u16(), bits })
+        }
+        t.names = move names
+        t.finish()
+
+        let seq_s = leafblower.tree.search(t, 0, "MODULENAME", 250)
+        let par_s = leafblower.tree.search_par(t, 0, "MODULENAME", 250)
+        assert seq_s.total == par_s.total && seq_s.total == 10_000
+        assert seq_s.ids == par_s.ids
+
+        let seq_i = t.insight(0, .Some(.Code))
+        let par_i = t.insight_par(0, .Some(.Code))
+        assert seq_i.bytes == par_i.bytes && seq_i.files == par_i.files
+        assert seq_i.largest == par_i.largest
+        assert seq_i.rebuildable == par_i.rebuildable && seq_i.rebuildable_bytes == par_i.rebuildable_bytes
+    }
+}

@@ -121,7 +121,7 @@ pub fn App.resize(mut a: App, w: f32, h: f32) {
 pub fn open(start: Start) -> u8
     needs { ui.WindowHost, Callback, leafblower.mac.Native, leafblower.mac.Shared, leafblower.disk.Sys, leafblower.trash.Bin, leafblower.trash.Files, std.tasks.Tasks, std.sys.Clock, std.sys.Fs }
 {
-    let app = App { home: start.home.clone(), now_ns: std.perf.now_ns(), wall_ns: std.sys.Clock.wall().ns }
+    let app = App { home: start.home.clone(), now_ns: std.perf.now_ns(), wall_ns: std.sys.Clock.wall().ns, uses_par: true }
     app.is_dark = leafblower.mac.is_dark()
     let sh = ui.Window.open(app.w, app.h, "Leafblower", if app.is_dark { .Dark } else { .Light }, ui.SurfaceMode.Standard {
         start_hidden: true, unified_toolbar: true, min_w_pt: 1000.0, min_h_pt: 540.0
@@ -137,6 +137,8 @@ pub fn open(start: Start) -> u8
     if !start.is_sandbox { app.recall() }
     app.capacity = leafblower.mac.capacity(start.home)
     let scene = ui.Scene.open<Msg>(1024, app.w, app.h)
+    scene.reserve_paint(2048)
+    scene.reserve_paint_text(512)
     if app.is_calm { scene.prefer(.Reduced) }
     let desk = Desk { sh: move sh, scene: move scene, app: move app }
     if start.root is .Some(root) { desk.app.wants.push(.Scan(root.clone())) }
@@ -175,7 +177,7 @@ fn dress(mut sh: ui.Window, a: App) needs { ui.WindowHost, leafblower.mac.Native
 fn run_loop(
     move first: Desk, asks: std.sync.Channel<Ask>, tells: std.sync.Channel<Tell>, wanted: std.sync.Atomic<u64>
     stop: std.sync.Atomic<bool>, totals: std.sync.Mutex<leafblower.scan.Totals>, remembers: bool
-) needs { ui.WindowHost, leafblower.mac.Native, leafblower.disk.Sys, Callback, std.sys.Clock, std.sys.Fs } {
+) needs { ui.WindowHost, leafblower.mac.Native, leafblower.disk.Sys, Callback, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let host = first.sh.host_handle()
     let slot = std.hot.box_new<Desk>(move first)
     let ev: buf<ui.engine.HostEvent> = std.buf.filled<ui.engine.HostEvent>(EVENTS, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
@@ -203,7 +205,9 @@ fn run_loop(
         d.shape_pointer()
 
         let wait: u64 = if !d.app.wants.is_empty() { 0 } else if is_moving || d.scene.wants_frame_now() { 16 }
-            else if d.app.phase == .Scanning { 40 } else if !(d.app.toast is .None) { 500 } else { 2000 }
+            else if d.app.phase == .Scanning { 40 }
+            else if d.app.toast is .Some(t) { if t.until_ns > now { std.num.min((t.until_ns - now) / 1_000_000 + 1, 500) } else { 0 } }
+            else { 60_000 }
         sync_ime(mut d.sh)
         std.hot.box_put<Desk>(slot, move d)
         let n = {
@@ -211,8 +215,22 @@ fn run_loop(
             ui.poll_live(host, wait, mut into, Callback.live(), slot)
         }
         let after: Desk = std.hot.box_take<Desk>(slot)
+        let map_id = ui.key("root").child("body").child("main").child("middle").child("map")
         for i in 0..n {
             let e = ev.get(i)
+            // Coalesce consecutive pointer moves in the same poll batch.
+            if e.kind == ui.engine.EV_MOVE && i + 1 < n && ev.get(i + 1).kind == ui.engine.EV_MOVE { continue }
+            // Skip intra-tile pointer moves that leave hover and hovered widget unchanged, avoiding full redraws.
+            if e.kind == ui.engine.EV_MOVE && !after.scene.is_dragging() && after.app.phase == .Ready
+                && after.app.dialog is .None && after.app.zoom is .None && after.scene.hovered() == map_id {
+                let m = after.app.map()
+                let px = e.a.to_f32() / 16.0
+                let py = e.b.to_f32() / 16.0
+                if m.has(px, py) {
+                    let next_hover: Option<u32> = if leafblower.layout.hit(after.app.tiles, px - m.x, py - m.y) is .Some(ti) && !(after.app.tiles[ti].shape is .Rest(_)) { .Some(after.app.tiles[ti].id) } else { .None }
+                    if next_hover == after.app.hover { continue }
+                }
+            }
             if e.kind == ui.engine.EV_MENU {
                 after.menu(leafblower.mac.command(e.mods))
             } else if !after.route(e) {
@@ -266,8 +284,8 @@ fn Desk.menu(mut d: Desk, c: leafblower.mac.Command) needs { ui.WindowHost, leaf
 /// An answer from the worker.
 fn Desk.hear(mut d: Desk, move t: Tell) needs { leafblower.mac.Native } {
     match move t {
-        .Scanned { serial, tree, failure } => if serial == d.app.serial && d.app.phase == .Scanning {
-            d.app.end_scan(match move tree { .Some(x) => Result<leafblower.tree.Tree, leafblower.scan.Failure>.Ok(move x), .None => .Err(failure) })
+        .Scanned { serial, tree, insight, failure } => if serial == d.app.serial && d.app.phase == .Scanning {
+            d.app.end_scan_with(match move tree { .Some(x) => Result<leafblower.tree.Tree, leafblower.scan.Failure>.Ok(move x), .None => .Err(failure) }, move insight)
             d.app.capacity = leafblower.mac.capacity(d.app.root)
         }
         .Judged { serial, verdicts } => if serial == d.app.serial { d.app.ask(move verdicts) }
@@ -278,10 +296,12 @@ fn Desk.hear(mut d: Desk, move t: Tell) needs { leafblower.mac.Native } {
 }
 
 /// Does what the app asked for.
-fn Desk.fulfil(mut d: Desk, asks: std.sync.Channel<Ask>, wanted: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) needs { ui.WindowHost, leafblower.mac.Native, std.sys.Clock, std.sys.Fs } {
+fn Desk.fulfil(mut d: Desk, asks: std.sync.Channel<Ask>, wanted: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) needs { ui.WindowHost, leafblower.mac.Native, std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
     let wants = std.mem.take(mut d.app.wants)
     if wants.is_empty() { return }
     d.scene.invalidate()
+    let need_search = false
+    let need_insight = false
     for w in move wants {
         match move w {
             .Scan(given) => {
@@ -330,10 +350,15 @@ fn Desk.fulfil(mut d: Desk, asks: std.sync.Channel<Ask>, wanted: std.sync.Atomic
                 let _ = d.sh.clipboard_write(text)
             }
             .PrivacySettings => leafblower.mac.open_privacy_settings()
+            // Coalesce repeated parallel query/insight requests within the same poll batch.
+            .SearchPar => need_search = true
+            .InsightPar => need_insight = true
             // `on` has seen to these.
             .FocusSearch | .LeaveSearch => {}
         }
     }
+    if need_insight { d.app.run_insight_par() }
+    if need_search { d.app.run_search_par() }
 }
 
 priv fn App.paths(a: App) -> Vec<Vec<u8>> {

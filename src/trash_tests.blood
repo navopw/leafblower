@@ -188,3 +188,25 @@ test "putting back never takes something else that got the name in the bin" {
         }
     }
 }
+
+test "streaming judge detects clones, hardlinks, nested repos, and reuses scratch across a batch" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        leafblower.disk.test_file(home, "clones/orig.bin", 100_000)?
+        let _ = std.sys.Process.run(std.sys.Command { program: "/bin/cp", args: ["-c", "$home/clones/orig.bin", "$home/clones/copy.bin"], ..std.sys.command("/bin/cp") })?
+        leafblower.disk.test_file(home, "links/a.bin", 50_000)?
+        let _ = std.sys.Process.run(std.sys.Command { program: "/bin/ln", args: ["$home/links/a.bin", "$home/links/b.bin"], ..std.sys.command("/bin/ln") })?
+        leafblower.disk.test_file(home, "multi/r1/.git/HEAD", 5)?
+        leafblower.disk.test_file(home, "multi/r2/.git/HEAD", 5)?
+        let t = leafblower.scan.test_scan(home, home)
+        let scratch = JudgeScratch.new()
+        let v_clones = judge_with(item(t, leafblower.scan.test_find(t, "clones")), home, Atomic.new(false), mut scratch)
+        let v_links = judge_with(item(t, leafblower.scan.test_find(t, "links")), home, Atomic.new(false), mut scratch)
+        let v_multi = judge_with(item(t, leafblower.scan.test_find(t, "multi")), home, Atomic.new(false), mut scratch)
+        assert v_clones.refused is .None && !v_clones.is_changed && v_clones.is_shared
+        assert v_links.refused is .None && !v_links.is_changed && v_links.is_shared
+        assert v_multi.refused is .None && !v_multi.is_changed && v_multi.repositories == 2
+    }
+}

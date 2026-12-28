@@ -40,8 +40,14 @@ const MIN_AREA: f32 = 40.0
 /// that contains a point is the topmost one.
 pub fn layout(t: leafblower.tree.Tree, folder: u32, bounds: Rect) -> Vec<Tile> {
     let tiles: Vec<Tile> = Vec.with_capacity<Tile>(2048)
-    if !t.is_empty() { fill(t, folder, bounds, 0, mut tiles) }
+    layout_into(t, folder, bounds, mut tiles)
     tiles
+}
+
+/// Like `layout`, reusing `tiles`'s existing buffer across resizes and drags.
+pub fn layout_into(t: leafblower.tree.Tree, folder: u32, bounds: Rect, mut tiles: Vec<Tile>) {
+    tiles.clear()
+    if !t.is_empty() { fill(t, folder, bounds, 0, mut tiles) }
 }
 
 pub fn hit(tiles: Vec<Tile>, x: f32, y: f32) -> Option<u64> {
@@ -59,7 +65,7 @@ priv fn fill(t: leafblower.tree.Tree, folder: u32, bounds: Rect, depth: u32, mut
     let area_per_byte = bounds.w.to_f64() * bounds.h.to_f64() / n.size.to_f64()
     // Folders can hold a million files; the invisible ones never get sorted.
     let least = (MIN_AREA.to_f64() / area_per_byte).to_u64() + 1
-    let ids = t.children_by_size(folder, least)
+    let (ids, hidden) = t.children_by_size_and_hidden(folder, least)
     let areas: Vec<f32> = Vec.with_capacity<f32>(ids.len() + 1)
     let shown: u64 = 0
     for id in ids {
@@ -67,7 +73,6 @@ priv fn fill(t: leafblower.tree.Tree, folder: u32, bounds: Rect, depth: u32, mut
         shown += size
         areas.push((size.to_f64() * area_per_byte).to_f32())
     }
-    let hidden = visible_count(t, folder) - ids.len().to_u32()
     let rest = ((n.size - shown).to_f64() * area_per_byte).to_f32()
     if hidden > 0 && rest > 1.0 { areas.push(rest) }
 
@@ -99,17 +104,6 @@ priv fn on_grid(r: Rect) -> Rect {
 /// Room for a folder's contents. The gap after the last tile lies in the padding.
 pub fn inside(r: Rect) -> Rect {
     Rect { x: r.x + PADDING, y: r.y + HEADER, w: r.w - 2.0 * PADDING + GAP, h: r.h - HEADER - PADDING + GAP }
-}
-
-/// Children that take up space.
-priv fn visible_count(t: leafblower.tree.Tree, folder: u32) -> u32 {
-    let n = t.node(folder)
-    let count: u32 = 0
-    for id in n.first..n.first + n.count {
-        let c = t.node(id)
-        if c.size > 0 && !c.has(leafblower.tree.REMOVED) { count += 1 }
-    }
-    count
 }
 
 /// Packs `areas`, biggest first, into `bounds`, row by row along the shorter side. A row grows for
