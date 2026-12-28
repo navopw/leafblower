@@ -22,7 +22,7 @@ jobs:
           RUN_ID: ${{ github.event.workflow_run.id }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
           HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
-          HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          EVENT: ${{ github.event.workflow_run.event }}
         run: |
           # Only if no failed job ever had a runner. Real failures stay red.
           jobs=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID/jobs")
@@ -31,10 +31,13 @@ jobs:
             echo "A job failed on a runner. Not starting it again."
             exit 0
           fi
-          # An outdated commit would cancel the run of the newer one.
-          tip=$(git ls-remote "https://github.com/$HEAD_REPO.git" "refs/heads/$HEAD_BRANCH" | cut -f1)
-          if [ "$tip" != "$HEAD_SHA" ]; then
-            echo "The branch has moved on. Not starting it again."
+          # Starting an older run again would cancel the newer one. The newest commit may have no run,
+          # because pushes that only change docs don't start one.
+          newest=$(gh api --method GET "repos/$GH_REPO/actions/workflows/ci.yml/runs" \
+            -f branch="$HEAD_BRANCH" -f event="$EVENT" -f per_page=100 \
+            --jq '[.workflow_runs[] | select(.head_repository.full_name == env.HEAD_REPO)][0].id')
+          if [ "$newest" != "$RUN_ID" ]; then
+            echo "There is a newer run. Not starting this one again."
             exit 0
           fi
           gh api --method POST "repos/$GH_REPO/actions/runs/$RUN_ID/rerun"
