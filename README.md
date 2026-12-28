@@ -40,8 +40,8 @@ itself once it has access.
 
 From version 2.3 on, Leafblower updates itself. The second time you open it, it asks whether it may look for new
 versions on GitHub once a day and install them when you quit. You can change both in the *Leafblower* menu.
-After an update, macOS no longer recognises the app: click *Allow…* again, remove Leafblower from the
-list with *−*, and add it again.
+*Full Disk Access* stays on after these updates. Only if you gave it to version 2.2 or older, click *Allow…* again,
+remove Leafblower from the list with *−*, and add it again, once.
 
 ## Find your way
 
