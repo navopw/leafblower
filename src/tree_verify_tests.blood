@@ -1,0 +1,373 @@
+/// Proofs about the tree, on trees made up in memory. Nothing here looks at a disk.
+namespace leafblower.tree
+
+/// What a made-up tree is made from, so that a failure prints as a few numbers.
+@derive(Copy, Eq, Show)
+struct Recipe {
+    seed: u64
+    nodes: u64
+    /// Files have one of this many sizes: few make ties.
+    sizes: u64
+    /// One in this many entries is a folder.
+    folders: u64
+}
+
+/// Mixed cases, more than one SIMD block, and bytes that are not ASCII or not even text.
+const NAMES: [str; 12] = [
+    "alpha", "ALPHA-beta", "a", "Ab", "node_modules", "\u{e4}lpha", "\u{65e5}\u{672c}alpha", "xxxxxxxxxxxxxxxxAlpha"
+    "a-name-that-is-longer-than-two-blocks-of-simd.ALPHABET", "beta", "\u{212a}elvin", "aaaaaaaaaaaaaaab"
+]
+const QUERIES: [str; 9] = ["a", "AL", "alpha", "b", " beta ", "\u{e4}", "aab", "simd.alphabet", "nothing has this"]
+
+fn Recipe.draw(mut t: std.Tape, most: u64) -> Recipe {
+    Recipe { nodes: 1 + t.pick(most), sizes: 1 + t.pick(6), folders: 2 + t.pick(5), seed: t.pick(1_000_000) }
+}
+
+@derive(Copy)
+struct Dice { seed: u64, at: u64 }
+
+fn Dice.pick(mut d: Dice, n: u64) -> u64 {
+    d.at += 1
+    std.rand.splitmix_word(d.seed, d.at) % n
+}
+
+/// A tree that follows both rules at the top of `tree.blood`, before `finish`. Folders fill up in
+/// any order, as they do with several scan workers.
+fn Recipe.raw(r: Recipe) -> Tree {
+    let d = Dice { seed: r.seed, at: 0 }
+    let t = Tree { root_path: "/r" }
+    let at: Vec<u32> = []
+    for name in NAMES { at.push(t.names.len().to_u32()); t.names.push_str(name) }
+    t.names.push_byte(0xff)
+    t.nodes.push(Node { bits: DIR, name_len: 1 })
+    let open: Vec<u32> = [ROOT]
+    while !open.is_empty() && t.nodes.len() < r.nodes {
+        let i = d.pick(open.len())
+        let parent = open[i]
+        open[i] = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        let room = r.nodes - t.nodes.len()
+        // Only the last open folder gets many, and it keeps the tree growing up to `nodes`.
+        let is_last = open.is_empty()
+        let count = if is_last { 1 + d.pick(room) } else { d.pick(std.num.min(room, 12) + 1) }
+        t.nodes[parent.to_u64()].first = t.nodes.len().to_u32()
+        t.nodes[parent.to_u64()].count = count.to_u32()
+        for i in 0..count {
+            let name = d.pick(NAMES.len())
+            let bits = kind_bits(leafblower.kind.from_index(d.pick(leafblower.kind.COUNT)))
+            if d.pick(23) == 0 { bits |= INCOMPLETE }
+            let is_dir = d.pick(r.folders) == 0 || (is_last && i == 0 && count < room)
+            if is_dir {
+                bits |= DIR | (if d.pick(2) == 0 { REBUILDABLE } else { 0u16 })
+                open.push(t.nodes.len().to_u32())
+            }
+            t.nodes.push(Node {
+                parent, bits, size: if is_dir { 0 } else { d.pick(r.sizes) * 4096 }, ino: t.nodes.len()
+                name_at: at[name], name_len: NAMES[name].len().to_u16()
+            })
+        }
+    }
+    t
+}
+
+fn Recipe.tree(r: Recipe) -> Tree {
+    let t = r.raw()
+    t.finish()
+    t
+}
+
+/// Takes out a few items, never the root.
+fn remove_some(mut t: Tree, seed: u64, most: u64) {
+    let d = Dice { seed, at: 0 }
+    if t.len() < 2 { return }
+    for _i in 0..d.pick(most + 1) { t.remove((1 + d.pick(t.len() - 1)).to_u32()) }
+}
+
+/// A folder that is still there: the first one at or after a drawn place, else the root.
+fn some_folder(t: Tree, seed: u64) -> u32 {
+    let from = seed % t.len()
+    for i in from..t.len() { if t.nodes[i].is_dir() && t.exists(i.to_u32()) { return i.to_u32() } }
+    ROOT
+}
+
+/// Every total, worked out again the slow way: each entry walks up to the root.
+fn finish_holds(raw: Tree, t: Tree) -> bool {
+    let sizes: Vec<u64> = Vec.filled<u64>(raw.len(), 0)
+    let items: Vec<u32> = Vec.filled<u32>(raw.len(), 0)
+    let broken: Vec<bool> = Vec.filled<bool>(raw.len(), false)
+    for i in 0..raw.len() {
+        let n = raw.nodes[i]
+        for up in raw.ancestry(i.to_u32()) {
+            let u = up.to_u64()
+            sizes[u] += n.size
+            if u != i { items[u] += 1 }
+            if n.has(INCOMPLETE) { broken[u] = true }
+        }
+    }
+    for i in 0..t.len() {
+        let (was, n) = (raw.nodes[i], t.nodes[i])
+        if n.size != sizes[i] || n.items != items[i] || n.has(INCOMPLETE) != broken[i] { return false }
+        // The kind is that of the biggest child; the first one wins a tie.
+        let kind = was.kind()
+        let best: u64 = 0
+        for c in was.first..was.first + was.count { if t.node(c).size > best { best = t.node(c).size; kind = t.node(c).kind() } }
+        let flags: u16 = ~INCOMPLETE & ((1 << KIND_SHIFT) - 1)
+        if n.kind() != kind || (n.bits & flags) != (was.bits & flags) { return false }
+        if n.parent != was.parent || n.first != was.first || n.count != was.count || n.ino != was.ino { return false }
+    }
+    true
+}
+
+test "finish adds up sizes, counts, warnings and kinds of every folder" {
+    verify.property(name: "finish", seed: 11, trials: 300) { mut t =>
+        let r = Recipe.draw(mut t, 300)
+        t.show("recipe", r)
+        finish_holds(r.raw(), r.tree())
+    }
+    let left_out = verify.check(name: "finish", seed: 11, trials: 300) { mut t =>
+        let r = Recipe.draw(mut t, 300)
+        let done = r.tree()
+        // One entry was forgotten on the way up.
+        if done.len() > 1 { done.nodes[0].items -= 1 }
+        finish_holds(r.raw(), done)
+    }
+    verify.breaks("an entry not counted", left_out, .{}).assert_caught()
+}
+
+@budget(max_heap_allocs: 0)
+priv fn finish_without_memory(mut t: Tree) { t.finish() }
+
+test "finish needs no memory" {
+    let t = Recipe { seed: 5, nodes: 3000, sizes: 4, folders: 4 }.raw()
+    finish_without_memory(mut t)
+    assert t.node(ROOT).items == (t.len() - 1).to_u32()
+}
+
+/// Every folder holds what it had of its own plus what is still in it.
+fn totals_hold(raw: Tree, t: Tree) -> bool {
+    let removed: u32 = 0
+    for i in 0..t.len() {
+        let n = t.nodes[i]
+        let size = raw.nodes[i].size
+        let items: u32 = 0
+        for c in n.first..n.first + n.count {
+            if t.node(c).has(REMOVED) { continue }
+            size += t.node(c).size
+            items += t.node(c).items + 1
+        }
+        if n.size != size || n.items != items { return false }
+        if n.has(REMOVED) { removed += 1 }
+    }
+    t.removed == removed
+}
+
+fn is_same(a: Tree, b: Tree) -> bool {
+    if a.len() != b.len() || a.removed != b.removed { return false }
+    for i in 0..a.len() {
+        let (x, y) = (a.nodes[i], b.nodes[i])
+        if x.size != y.size || x.items != y.items || x.bits != y.bits { return false }
+    }
+    true
+}
+
+test "removing and restoring in any order keeps the totals, and all of it comes back" {
+    verify.property(name: "remove", seed: 12, trials: 300) { mut t =>
+        let r = Recipe.draw(mut t, 80)
+        t.show("recipe", r)
+        let (raw, was, now) = (r.raw(), r.tree(), r.tree())
+        let holds = true
+        for _i in 0..t.pick(24) {
+            let id = t.pick(now.len()).to_u32()
+            if t.bool() { now.remove(id) } else { now.restore(id) }
+            holds = holds && totals_hold(raw, now) && !now.node(ROOT).has(REMOVED)
+        }
+        // Back in an order that has nothing to do with the one they left in.
+        let start = t.pick(now.len())
+        for i in 0..now.len() { now.restore(((start + i) % now.len()).to_u32()) }
+        holds && is_same(was, now)
+    }
+    let lost = verify.check(name: "remove", seed: 12, trials: 300) { mut t =>
+        let r = Recipe.draw(mut t, 80)
+        let now = r.tree()
+        // Only marks the item.
+        let id = t.pick(now.len())
+        now.nodes[id].bits |= REMOVED
+        now.removed += 1
+        totals_hold(r.raw(), now)
+    }
+    verify.breaks("a removed item still counted", lost, .{}).assert_caught()
+}
+
+/// A way in which the slow answers below can be wrong, to see that the comparison notices.
+@derive(Copy, Eq, Show)
+enum Slip { None, LastTieWins, NestedCounts, RemovedCounts, OnlyIgnored }
+
+/// `insight` straight from its description: looks at every entry, sorts everything.
+fn slow_insight(t: Tree, folder: u32, only: Option<leafblower.kind.Kind>, slip: Slip) -> Insight {
+    let out = Insight { folder }
+    for i in 0..t.len() {
+        let id = i.to_u32()
+        let n = t.node(id)
+        if id == folder || !t.is_inside(id, folder) || (!t.exists(id) && slip != .RemovedCounts) { continue }
+        if n.has(REBUILDABLE) && n.size > 0 {
+            let is_top = true
+            let at = n.parent
+            while at != folder { if t.node(at).has(REBUILDABLE) { is_top = false }; at = t.node(at).parent }
+            if is_top || slip == .NestedCounts { out.rebuildable.push(id); out.rebuildable_bytes += n.size }
+        }
+        if n.is_dir() { continue }
+        out.bytes[n.kind().index()] += n.size
+        out.files[n.kind().index()] += 1
+        if n.size > 0 && (only is .None || only == .Some(n.kind()) || slip == .OnlyIgnored) { out.largest.push(id) }
+    }
+    slow_sort(t, mut out.largest, slip)
+    out.largest.truncate(LARGEST)
+    slow_sort(t, mut out.rebuildable, .None)
+    out
+}
+
+fn slow_sort(t: Tree, mut ids: Vec<u32>, slip: Slip) {
+    ids.sort_by { a, b =>
+        let (x, y) = (t.node(a).size, t.node(b).size)
+        if x != y { y.cmp(x) } else if slip == .LastTieWins { b.cmp(a) } else { a.cmp(b) }
+    }
+}
+
+fn agree(a: Insight, b: Insight) -> bool {
+    a.folder == b.folder && a.bytes == b.bytes && a.files == b.files && a.largest == b.largest
+        && a.rebuildable == b.rebuildable && a.rebuildable_bytes == b.rebuildable_bytes
+}
+
+fn some_kind(mut t: std.Tape) -> Option<leafblower.kind.Kind> {
+    let k = t.pick(leafblower.kind.COUNT + 1)
+    if k == 0 { .None } else { .Some(leafblower.kind.from_index(k - 1)) }
+}
+
+/// Now and then more files than `LARGEST * 8`, where the list gets cut on the way.
+fn insight_proof(slip: Slip, mut cuts: u64) -> verify.Proof<()> {
+    verify.check(name: "insight", seed: 13, trials: 160) { mut t =>
+        let is_big = t.pick(8) == 1
+        let r = Recipe.draw(mut t, 200)
+        if is_big { r.nodes += 5000 }
+        t.show("recipe", r)
+        let tree = r.tree()
+        remove_some(mut tree, r.seed, t.pick(5))
+        let folder = if is_big { ROOT } else { some_folder(tree, t.pick(tree.len())) }
+        let only: Option<leafblower.kind.Kind> = if is_big { .None } else { some_kind(mut t) }
+        let slow = slow_insight(tree, folder, only, slip)
+        let files: u64 = 0
+        for k in 0..leafblower.kind.COUNT { files += slow.files[k] }
+        if files > LARGEST * 16 { cuts += 1 }
+        agree(tree.insight(folder, only), slow)
+    }
+}
+
+test "insight says what looking at every entry says" {
+    let cuts: u64 = 0
+    insight_proof(.None, mut cuts).assert_ok()
+    // Without enough files the list would never be cut on the way.
+    assert cuts > 0
+    verify.assert_all_break([
+        verify.breaks("the last of a tie wins", insight_proof(.LastTieWins, mut cuts), .{})
+        verify.breaks("nested folders count twice", insight_proof(.NestedCounts, mut cuts), .{})
+        verify.breaks("removed items count", insight_proof(.RemovedCounts, mut cuts), .{})
+        verify.breaks("the kind is ignored", insight_proof(.OnlyIgnored, mut cuts), .{})
+    ])
+}
+
+fn slow_search(t: Tree, folder: u32, query: str, most: u64) -> Found {
+    let want = std.bytes.of_str(query.trim())
+    let out = Found {}
+    for i in 0..t.len() {
+        let id = i.to_u32()
+        if id == folder || !t.is_inside(id, folder) || !t.exists(id) || !slow_contains(t.name_bytes(id), want) { continue }
+        out.total += 1
+        out.ids.push(id)
+    }
+    slow_sort(t, mut out.ids, .None)
+    out.ids.truncate(most)
+    out
+}
+
+fn slow_contains(name: [u8], want: Vec<u8>) -> bool {
+    if want.is_empty() { return false }
+    for from in 0..name.len() {
+        let k: u64 = 0
+        while k < want.len() && from + k < name.len() && lower(name[from + k]) == lower(want[k]) { k += 1 }
+        if k == want.len() { return true }
+    }
+    false
+}
+
+@derive(Eq, Show)
+struct Lookup { recipe: Recipe, removed: u64, folder: u64, query: u64, more: u64, most: u64 }
+
+fn Lookup.draw(mut t: std.Tape) -> Lookup {
+    Lookup {
+        recipe: Recipe.draw(mut t, if t.pick(6) == 0 { 4000 } else { 250 }), removed: t.pick(5), folder: t.pick(5000)
+        query: t.pick(QUERIES.len()), more: t.pick(QUERIES.len()), most: 1 + t.pick(250)
+    }
+}
+
+fn Lookup.tree(l: Lookup) -> Tree {
+    let t = l.recipe.tree()
+    remove_some(mut t, l.recipe.seed, l.removed)
+    t
+}
+
+fn told(f: Found) -> (u64, Vec<u32>) { (f.total, f.ids.clone()) }
+
+test "search finds what comparing every name finds" {
+    verify.compare<Lookup, (u64, Vec<u32>)>(
+        .{ name: "search", seed: 14, trials: 150 },
+        { mut t: std.Tape => Lookup.draw(mut t) },
+        { l: Lookup => { let t = l.tree(); told(search(t, some_folder(t, l.folder), QUERIES[l.query], l.most)) } },
+        { l: Lookup => { let t = l.tree(); told(slow_search(t, some_folder(t, l.folder), QUERIES[l.query], l.most)) } },
+    )
+}
+
+/// `query`, then the same with more typed before or after it.
+fn Lookup.refined(l: Lookup) -> str { if l.most % 2 == 0 { "${QUERIES[l.query].trim()}${QUERIES[l.more].trim()}" } else { "${QUERIES[l.more].trim()}${QUERIES[l.query].trim()}" } }
+
+test "narrowing a complete list finds what a new search finds" {
+    verify.compare<Lookup, (u64, Vec<u32>)>(
+        .{ name: "search_subset", seed: 15, trials: 200 },
+        { mut t: std.Tape => Lookup.draw(mut t) },
+        { l: Lookup => {
+            let t = l.tree()
+            let all = search(t, some_folder(t, l.folder), QUERIES[l.query], t.len())
+            told(search_subset(t, all.ids, l.refined()))
+        } },
+        { l: Lookup => { let t = l.tree(); told(search(t, some_folder(t, l.folder), l.refined(), t.len())) } },
+    )
+    let cut = verify.check_compare<Lookup, (u64, Vec<u32>)>(
+        .{ name: "search_subset", seed: 15, trials: 200 },
+        { mut t: std.Tape => Lookup.draw(mut t) },
+        { l: Lookup => {
+            let t = l.tree()
+            told(search_subset(t, search(t, some_folder(t, l.folder), QUERIES[l.query], 3).ids, QUERIES[l.query]))
+        } },
+        { l: Lookup => { let t = l.tree(); told(search(t, some_folder(t, l.folder), QUERIES[l.query], t.len())) } },
+    )
+    verify.breaks("narrowing a list that was cut", cut, .{}).assert_caught()
+}
+
+test "many threads find what one finds, ties and nested folders included" {
+    provide { std.tasks.PoolTasks } {
+        // Below `PAR_MIN` both are the same code, so these are few and big.
+        verify.property(name: "parallel", seed: 16, trials: 12, shrink_replays: 12) { mut t =>
+            // Either ties everywhere, or enough sizes that the 200th largest is not as big as the first.
+            let sizes = if t.bool() { 1 + t.pick(4) } else { 500 + t.pick(5000) }
+            let r = Recipe { seed: t.pick(1_000_000), nodes: PAR_MIN + 1 + t.pick(4000), sizes, folders: 3 + t.pick(30) }
+            t.show("recipe", r)
+            let tree = r.tree()
+            let only = some_kind(mut t)
+            let query = QUERIES[t.pick(QUERIES.len())]
+            let most = 1 + t.pick(250)
+            tree.len() == r.nodes
+                && agree(tree.insight(ROOT, only), tree.insight_par(ROOT, only))
+                && agree(tree.insight(ROOT, .None), tree.insight_par(ROOT, .None))
+                && told(search(tree, ROOT, query, most)) == told(search_par(tree, ROOT, query, most))
+        }
+    }
+}

@@ -1,0 +1,401 @@
+/// Proofs about `App`, which has no effects: what the window, the worker and the disk would answer
+/// is made up here. Nothing in this file has a disk or a bin.
+namespace leafblower.app
+
+/// What can happen to the app, from the outside or from the worker.
+@derive(Copy, Eq, Show)
+enum Act {
+    Pick(Tab)
+    Filter(leafblower.kind.Kind)
+    Query(u64)
+    All
+    Go(u32)
+    Row { nth: u64, add: bool, range: bool }
+    Step(i64)
+    Cancel
+    Do(leafblower.mac.Command)
+    Confirm
+    Undo
+    Resize(bool)
+    /// `Desk.fulfil`: does what the app asked for since the last frame.
+    Fulfil
+    RunInsightPar
+    RunSearchPar
+    /// The worker's next answer, and whether what it did worked.
+    Answer(bool)
+    BeginScan
+    Progress
+    EndScan(bool)
+}
+
+const TYPED: [str; 7] = ["", "a", "al", "alpha", "ALPHA", "  ", "zz"]
+
+/// What the worker has been asked and has not answered yet, first come first served.
+enum Job {
+    Judge { serial: u64, items: Vec<leafblower.trash.Item> }
+    Move { scan: u64, items: Vec<leafblower.trash.Item> }
+    Back { scan: u64, ids: Vec<u32> }
+}
+
+struct World {
+    app: App
+    /// What every scan finds.
+    disk: leafblower.tree.Tree
+    jobs: Vec<Job> = []
+}
+
+/// Two levels of folders, one rebuildable folder inside another, and names that the queries tell apart.
+fn small_disk() -> leafblower.tree.Tree {
+    let t = leafblower.tree.Tree { root_path: "/Users/stan" }
+    let dir = leafblower.tree.DIR
+    let built = dir | leafblower.tree.REBUILDABLE
+    let code = leafblower.tree.kind_bits(.Code)
+    let media = leafblower.tree.kind_bits(.Media)
+    push_node(mut t, "stan", 0, dir, 1, 3, 0)
+    push_node(mut t, "web", 0, dir, 4, 2, 0)
+    push_node(mut t, "alphas", 0, dir, 6, 2, 0)
+    push_node(mut t, "alone.mov", 0, media, 0, 0, 70)
+    push_node(mut t, "node_modules", 1, built, 8, 2, 0)
+    push_node(mut t, "app.ts", 1, code, 0, 0, 10)
+    push_node(mut t, "alpha.mov", 2, media, 0, 0, 50)
+    push_node(mut t, "ALPHA.ts", 2, code, 0, 0, 50)
+    push_node(mut t, "dist", 4, built, 10, 1, 0)
+    push_node(mut t, "alp.ts", 4, code, 0, 0, 5)
+    push_node(mut t, "lib.ts", 8, code, 0, 0, 20)
+    t.finish()
+    t
+}
+
+fn push_node(mut t: leafblower.tree.Tree, name: str, parent: u32, bits: u16, first: u32, count: u32, size: u64) {
+    t.nodes.push(leafblower.tree.Node { size: size * 4096, ino: t.len(), parent, first, count, bits, name_at: t.names.len().to_u32(), name_len: name.len().to_u16() })
+    t.names.push_str(name)
+}
+
+/// The same, made to count as huge by empty folders at the end that are in no other folder. It takes
+/// the way of a tree with millions of items, and every answer still fits on a page.
+fn padded(t: leafblower.tree.Tree) -> leafblower.tree.Tree {
+    let out = t.clone()
+    out.nodes.reserve(leafblower.tree.PAR_MIN)
+    while out.len() < leafblower.tree.PAR_MIN { out.nodes.push(leafblower.tree.Node { bits: leafblower.tree.DIR }) }
+    out
+}
+
+fn World.new(move disk: leafblower.tree.Tree, uses_par: bool) -> World {
+    let a = App { home: "/Users/stan", now_ns: 1, is_calm: true, uses_par }
+    a.begin_scan("/Users/stan")
+    a.end_scan(.Ok(disk.clone()))
+    World { app: move a, disk: move disk }
+}
+
+fn World.act(mut w: World, act: Act) needs { std.tasks.Tasks } {
+    match act {
+        .Pick(t) => w.app.update(.Pick(t))
+        .Filter(k) => w.app.update(.Filter(k))
+        .Query(i) => w.app.update(.Query(TYPED[i].clone()))
+        .All => w.app.update(.All)
+        // Tiles and rows only ever offer what is there.
+        .Go(id) => if w.app.tree.exists(id) { w.app.update(.Go(id)) }
+        .Row { nth, add, range } => if nth < w.app.rows.len() { w.app.update(.RowDown { id: w.app.rows[nth], right: false, clicks: 1, add, range }) }
+        .Step(by) => w.app.update(.Step(by))
+        .Cancel => w.app.update(.Cancel)
+        .Do(c) => w.app.update(.Do(c))
+        .Confirm => w.app.update(.Confirm)
+        .Undo => w.app.update(.Undo)
+        .Resize(big) => w.app.resize(if big { 1180.0 } else { 700.0 }, if big { 760.0 } else { 300.0 })
+        .Fulfil => w.fulfil()
+        .RunInsightPar => w.app.run_insight_par()
+        .RunSearchPar => w.app.run_search_par()
+        .Answer(works) => w.answer(works)
+        .BeginScan => w.app.begin_scan("/Users/stan")
+        .Progress => w.app.show_progress(leafblower.scan.Totals {
+            live: [leafblower.scan.Live { name_at: 0, name_len: 4, parent: 0, first: 1, count: 1, bytes: 9 }, leafblower.scan.Live { name_at: 0, name_len: 4, parent: 0, bytes: 5 }]
+            names: std.bytes.Bytes.from_vec(std.bytes.of_str("stan")), items: 2, bytes: 14, near: 1
+        })
+        .EndScan(works) => if w.app.phase == .Scanning { w.app.end_scan(if works { .Ok(w.disk.clone()) } else { .Err(.Cancelled) }) }
+    }
+}
+
+/// Like `Desk.fulfil`, without a window and with `jobs` for the worker.
+fn World.fulfil(mut w: World) needs { std.tasks.Tasks } {
+    let need_search = false
+    let need_insight = false
+    for want in move std.mem.take(mut w.app.wants) {
+        match move want {
+            .Judge => {
+                let items = [leafblower.trash.item(w.app.tree, id) for id in w.app.targets()]
+                w.jobs.push(.Judge { serial: w.app.serial, items })
+            }
+            .Trash => {
+                let items: Vec<leafblower.trash.Item> = []
+                if w.app.dialog is .Some(q) { for v in q.verdicts { if v.refused is .None { items.push(v.item.clone()) } } }
+                w.jobs.push(.Move { scan: w.app.scan, items })
+            }
+            .PutBack => if (try w.app.trashed.pop()).ok() is .Some(b) { w.jobs.push(.Back { scan: b.scan, ids: [t.id for t in b.items] }) }
+            .SearchPar => need_search = true
+            .InsightPar => need_insight = true
+            _ => {}
+        }
+    }
+    if need_insight { w.app.run_insight_par() }
+    if need_search { w.app.run_search_par() }
+}
+
+fn World.answer(mut w: World, works: bool) {
+    if w.jobs.is_empty() { return }
+    let job = (try w.jobs.remove(0)).ok()
+    if move job is .Some(j) {
+        match move j {
+            .Judge { serial, items } => if serial == w.app.serial {
+                let verdicts: Vec<leafblower.trash.Verdict> = []
+                for it in items { verdicts.push(leafblower.trash.Verdict { size: it.size, refused: if works { .None } else { .Some(.Gone) }, item: it.clone() }) }
+                w.app.ask(move verdicts)
+            }
+            .Move { scan, items } => {
+                let gone: Vec<leafblower.trash.Trashed> = []
+                if works { for it in items { gone.push(leafblower.trash.Trashed { id: it.id, from: [], to: [1], dev: 0, ino: 0, size: it.size }) } }
+                let failed: Vec<str> = if works { [] } else { ["It no longer exists"] }
+                w.app.moved(Batch { scan, items: move gone }, failed)
+            }
+            .Back { scan, ids } => if works { w.app.put_back(scan, ids, []) } else { w.app.put_back(scan, [], ["The folder it was in is gone"]) }
+        }
+    }
+}
+
+fn App.is_waiting(a: App) -> bool {
+    for w in a.wants { if w is .SearchPar | .InsightPar { return true } }
+    false
+}
+
+/// What the list has to show, asked of the tree again, and how much there is of it.
+fn fresh_rows(a: App) -> (Vec<u32>, u64) {
+    if a.tab is .Found {
+        let r = leafblower.tree.search(a.tree, a.at, a.query, ROWS)
+        return (r.ids.clone(), r.total)
+    }
+    let all: Vec<u32> = match a.tab {
+        .Contents => a.tree.children_by_size(a.at, 0)
+        .Largest => a.tree.insight(a.at, a.filter).largest.clone()
+        _ => a.tree.insight(a.at, .None).rebuildable.clone()
+    }
+    let total = all.len()
+    all.truncate(ROWS)
+    (all, total)
+}
+
+/// The first promise that `a` breaks; empty if it keeps them all. `ids` is how many real items the
+/// tree has, without padding.
+fn broken_by(a: App, ids: u64) -> str {
+    if a.tiles.len() != a.dim.len() { return "every tile is lit or dim" }
+    if a.rows.len() != a.rows_set.len() || a.rows.len() != a.row_names.len() || a.rows.len() != a.row_sizes.len() { return "the drawn rows are the rows" }
+    if !(a.tab is .Contents) && a.row_places.len() != a.rows.len() { return "every row has a place" }
+    if a.rows.len() > a.rows_total { return "there are no more rows than hits" }
+    for id in a.rows { if !a.rows_set.contains(id) || id.to_u64() >= a.tree.len() { return "the drawn rows are the rows" } }
+    if a.dialog is .Some(_) && a.commands() != 0 { return "the question comes first" }
+    if a.phase != .Ready {
+        if !a.selection.is_empty() || !(a.dialog is .None) || a.at != 0 { return "nothing is selected before there is a tree" }
+        if a.phase == .Welcome && (!a.tree.is_empty() || !a.rows.is_empty()) { return "the first screen is empty" }
+        return ""
+    }
+
+    if a.tree.is_empty() || !a.tree.exists(a.at) || !a.tree.node(a.at).is_dir() { return "the folder on show is there" }
+    for id in a.back { if id.to_u64() >= ids { return "history leads into this tree" } }
+    for id in a.forward { if id.to_u64() >= ids { return "history leads into this tree" } }
+
+    for i in 0..a.selection.len() {
+        let id = a.selection[i]
+        if !a.tree.exists(id) || id == a.at || !a.tree.is_inside(id, a.at) { return "only what is there and in sight is selected" }
+        for j in 0..i { if a.selection[j] == id { return "nothing is selected twice" } }
+    }
+    for i in 0..ids {
+        let id = i.to_u32()
+        if a.is_selected(id) != a.selection.contains(id) || a.selected_set.contains(id) != a.selection.contains(id) { return "is_selected is the selection" }
+    }
+    let sum: u64 = 0
+    for id in leafblower.trash.outermost(a.tree, a.selection) { sum += a.tree.node(id).size }
+    if a.selected_bytes() != sum || a.selected_bytes_cache != sum { return "selected_bytes is the sum of the selection" }
+
+    let (rows, total) = fresh_rows(a)
+    if a.is_waiting() && a.rows.is_empty() { return "" }
+    if a.rows != rows || a.rows_total != total { return "the list shows what the tree says" }
+    ""
+}
+
+// ---- Every order of a few actions
+
+/// `app` as far as the actions below can tell two of them apart. They never look at the history, the
+/// toast or the counters that only drive drawing.
+@derive(Eq, Hash)
+struct Key {
+    at: u32, tab: u64, tab_before: u64, query: str, last_query: str, filter: u64, insight_filter: u64
+    selection: Vec<u32>, anchor: u32, rows: Vec<u32>, rows_total: u64, found: Vec<u32>, found_total: u64
+    insight: u32, is_stale: bool, largest: Vec<u32>, rebuildable: Vec<u32>, shows_list: bool, is_lent: bool, gone: Vec<u32>, trashed: u64
+}
+
+fn kind_key(k: Option<leafblower.kind.Kind>) -> u64 { if k is .Some(x) { 1 + x.index() } else { 0 } }
+
+fn key_of(a: App) -> Key {
+    let gone: Vec<u32> = []
+    for i in 0..a.tree.len() { if a.tree.nodes[i].has(leafblower.tree.REMOVED) { gone.push(i.to_u32()) } }
+    Key {
+        at: a.at, tab: tab_index(a.tab), tab_before: tab_index(a.tab_before), query: a.query.clone(), last_query: a.last_query.clone()
+        filter: kind_key(a.filter), insight_filter: kind_key(a.insight_filter), selection: a.selection.clone(), anchor: a.anchor
+        rows: a.rows.clone(), rows_total: a.rows_total, found: a.found.clone(), found_total: a.found_total
+        insight: a.insight.folder, is_stale: a.insight.is_stale, largest: a.insight.largest.clone(), rebuildable: a.insight.rebuildable.clone()
+        shows_list: a.shows_list, is_lent: a.is_list_lent, gone, trashed: a.trashed.len()
+    }
+}
+
+struct Seen { key: Key, app: App }
+
+impl std.Eq for Seen { fn eq(a: Self, b: Self) -> bool { a.key == b.key } }
+impl std.Hash for Seen { fn hash(s: Self) -> u64 { s.key.hash() } }
+
+/// A mistake to plant, to see that the proofs notice.
+@derive(Copy, Eq, Show)
+enum Flaw { None, OldRows, GoneSelected, OldSum, Repeats }
+
+/// The real app, driven by everything in `acts`.
+struct Real { acts: Vec<Act>, flaw: Flaw = .None }
+
+impl verify.Model<Seen, Act> for Real {
+    fn init(_m: Self, mut out: Vec<Seen>) {
+        let w = World.new(small_disk(), false)
+        out.push(Seen { key: key_of(w.app), app: w.app.clone() })
+    }
+    fn actions(m: Self, _s: Seen, mut out: Vec<Act>) { for a in m.acts { out.push(a) } }
+    fn step(m: Self, s: Seen, act: Act) -> Option<Seen> {
+        let a = s.app.clone()
+        a.wants.clear()
+        match act {
+            .Pick(t) => a.update(.Pick(t))
+            .Filter(k) => a.update(.Filter(k))
+            .Query(i) => a.update(.Query(TYPED[i].clone()))
+            .All => a.update(.All)
+            .Go(id) => if a.tree.exists(id) { a.update(.Go(id)) }
+            .Cancel => a.update(.Cancel)
+            .Do(c) => a.update(.Do(c))
+            // All in one go: the selection is moved, or the last batch comes back.
+            .Confirm => if !a.targets().is_empty() {
+                let items = [leafblower.trash.Trashed { id, from: [], to: [1], dev: 0, ino: 0, size: a.tree.node(id).size } for id in a.targets()]
+                a.moved(Batch { scan: a.scan, items }, [])
+            }
+            .Undo => if (try a.trashed.pop()).ok() is .Some(b) { a.put_back(b.scan, [t.id for t in b.items], []) }
+            _ => return .None
+        }
+        match m.flaw {
+            .None => {}
+            .OldRows => if act is .Query(_) { a.rows = s.app.rows.clone() }
+            .GoneSelected => if act is .Confirm { a.selection = s.app.selection.clone() }
+            .OldSum => a.selected_bytes_cache = s.app.selected_bytes_cache
+            .Repeats => if act is .All { for id in s.app.selection { a.selection.push(id) } }
+        }
+        .Some(Seen { key: key_of(a), app: a })
+    }
+    fn check(_m: Self, s: Seen, mut broken: Vec<verify.FailureId>) {
+        let why = broken_by(s.app, s.app.tree.len())
+        if !why.is_empty() { broken.push(verify.FailureId.invariant("app", .Custom(why))) }
+    }
+}
+
+impl verify.Named<Act> for Real { fn action_name(_m: Self, a: Act) -> str { "$a" } }
+
+test "no order of tabs, filters, searches and folders shows or selects anything stale" {
+    let sp = verify.spec<Real, Seen, Act>(Real { acts: [
+        .Pick(.Contents), .Pick(.Largest), .Pick(.Rebuildable), .Pick(.Found), .Filter(.Code), .Query(0), .Query(1), .Query(3), .All, .Go(0), .Go(1), .Go(2), .Cancel
+    ] })
+    let _ = sp.explore(.{ name: "browse" })
+}
+
+fn moving(flaw: Flaw) -> verify.Spec<Real, Seen, Act, verify.Exact<Real, Seen>> {
+    verify.spec<Real, Seen, Act>(Real { flaw, acts: [.Pick(.Largest), .Pick(.Rebuildable), .Query(2), .All, .Go(0), .Go(1), .Go(4), .Cancel, .Confirm, .Undo] })
+}
+
+test "no order of moving, undoing and browsing shows or selects anything stale" {
+    let _ = moving(.None).explore(.{ name: "move" })
+    let checks: Vec<verify.BreakVerdict> = []
+    for flaw in [Flaw.OldRows, .GoneSelected, .OldSum, .Repeats] {
+        checks.push(verify.breaks("$flaw", moving(flaw).try_explore(.{ name: "move" }).verdict, .{}))
+    }
+    verify.assert_all_break(checks)
+}
+
+// ---- Any order of everything, answers that come late included
+
+fn some_tab(mut t: std.Tape) -> Tab { [Tab.Contents, .Largest, .Rebuildable, .Found][t.pick(4)] }
+
+fn some_act(mut t: std.Tape, folders: u64) -> Act {
+    match t.pick(26) {
+        0 | 1 => .Pick(some_tab(mut t))
+        2 => .Filter(if t.bool() { .Code } else { .Media })
+        3 | 4 => .Query(t.pick(TYPED.len()))
+        5 | 6 => .All
+        7 | 8 => .Go(t.pick(folders).to_u32())
+        9 => .Row { nth: t.pick(6), add: t.bool(), range: t.bool() }
+        10 => .Step(if t.bool() { 1 } else { -1 })
+        11 => .Cancel
+        12 => .Do([leafblower.mac.Command.Back, .Forward, .Up, .Clear, .Inspector, .Sidebar, .Rescan, .Enter][t.pick(8)])
+        13 | 14 => .Do(.Trash)
+        15 | 16 => .Confirm
+        17 => .Undo
+        18 | 19 => .Fulfil
+        20 => if t.bool() { .RunInsightPar } else { .RunSearchPar }
+        21 | 22 => .Answer(t.pick(5) > 0)
+        23 => .Resize(t.bool())
+        24 => if t.pick(3) == 0 { .BeginScan } else { .Progress }
+        _ => .EndScan(t.pick(4) > 0)
+    }
+}
+
+/// What usually comes next, so that a move gets as far as the worker's last answer.
+fn World.next(w: World) -> Option<Act> {
+    if w.app.dialog is .Some(q) && q.stage == .Asking { return .Some(.Confirm) }
+    if !w.app.wants.is_empty() { return .Some(.Fulfil) }
+    if !w.jobs.is_empty() { return .Some(.Answer(true)) }
+    .None
+}
+
+/// Plays `steps` random actions and looks at the app after each. Every place that `reach` names has to
+/// be passed by some run, or the proof says nothing about it.
+fn play(mut t: std.Tape, mut reach: verify.ReachTracker, move disk: leafblower.tree.Tree, ids: u64, uses_par: bool, steps: u64) -> verify.Check needs { std.tasks.Tasks } {
+    let w = World.new(move disk, uses_par)
+    for _i in 0..steps {
+        let act = some_act(mut t, ids)
+        if t.pick(3) == 1 && w.next() is .Some(usual) { act = usual }
+        let was_gone = w.app.tree.removed
+        w.act(act)
+        t.show("act", act)
+        let why = broken_by(w.app, ids)
+        if !why.is_empty() { return verify.Check.fail("app", .Custom(why), "after $act") }
+        let _ = reach.sometimes("something was moved", w.app.tree.removed > was_gone)
+        let _ = reach.sometimes("something came back", w.app.tree.removed < was_gone)
+        let _ = reach.sometimes("an answer is late", w.app.phase != .Ready && !w.jobs.is_empty())
+        if uses_par {
+            let _ = reach.sometimes("the list waits for the next frame", w.app.is_waiting() && w.app.rows.is_empty())
+        } else {
+            // From here on `is_selected` asks the set.
+            let _ = reach.sometimes("more than eight are selected", w.app.selection.len() > 8)
+        }
+    }
+    .Pass
+}
+
+test "no order of clicks, keys and late answers breaks the app" {
+    verify.simulate("app", .{ seed: 31, trials: 1500 }) { mut t, mut reach =>
+        provide { std.tasks.Tasks.Deterministic } {
+            let is_small = t.bool()
+            let disk = if is_small { small_disk() } else { leafblower.tree.Recipe.draw(mut t, 60).tree() }
+            let ids = disk.len()
+            play(mut t, mut reach, move disk, ids, false, 30)
+        }
+    }.assert_ok()
+}
+
+test "a list that waits for the next frame never offers the rows from before" {
+    verify.simulate("app on a huge tree", .{ seed: 32, trials: 60 }) { mut t, mut reach =>
+        provide { std.tasks.Tasks.Deterministic } {
+            let disk = small_disk()
+            let ids = disk.len()
+            play(mut t, mut reach, padded(disk), ids, true, 30)
+        }
+    }.assert_ok()
+}

@@ -738,7 +738,10 @@ priv fn App.browse(mut a: App, move msg: Msg) {
         .RowHover(id) => a.hover = .Some(id)
         .Go(id) => a.go(id)
         .Pick(t) => {
+            let was = a.tab
             a.tab = t
+            // Hits are only kept up to date while they are on show.
+            if t is .Found && !(was is .Found) { a.search() }
             a.refresh()
         }
         .Filter(k) => a.set_filter(if a.filter == .Some(k) { .None } else { .Some(k) })
@@ -936,7 +939,8 @@ pub fn App.moved(mut a: App, move batch: Batch, failed: Vec<str>) {
     let bytes: u64 = 0
     for t in batch.items { bytes += t.size }
     let n = batch.items.len()
-    if batch.scan == a.scan {
+    // A scan that failed or still runs has no tree.
+    if batch.scan == a.scan && a.phase == .Ready {
         for t in batch.items { a.tree.remove(t.id) }
         a.settle()
     }
@@ -954,7 +958,7 @@ pub fn App.moved(mut a: App, move batch: Batch, failed: Vec<str>) {
 }
 
 pub fn App.put_back(mut a: App, scan: u64, ids: Vec<u32>, failed: Vec<str>) {
-    let is_here = scan == a.scan
+    let is_here = scan == a.scan && a.phase == .Ready
     if is_here {
         for id in ids { a.tree.restore(id) }
         a.settle()
