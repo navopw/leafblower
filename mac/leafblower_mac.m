@@ -1,6 +1,6 @@
 // What only AppKit can do, behind plain C calls for `src/mac.blood`: the Trash, menus, Quick Look,
-// the folder picker, folders dropped on the app, and updates. Everything here runs on the main thread,
-// except lb_trash and lb_is_in_icloud.
+// the folder picker, folders dropped on the app, updates, and the way to Full Disk Access. Everything here
+// runs on the main thread, except lb_trash and lb_is_in_icloud.
 #if !__has_feature(objc_arc)
 #error "needs -fobjc-arc"
 #endif
@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <stdint.h>
 #include <string.h>
+#include <sys/mount.h>
 #include <unistd.h>
 
 // The window's event queue, from Blood's ui package.
@@ -38,6 +39,8 @@ static int64_t copy_out(NSString *s, uint8_t *out, size_t cap) {
 static NSURL *url_of(const char *path) {
     return path && *path ? [NSURL fileURLWithFileSystemRepresentation:path isDirectory:NO relativeToURL:nil] : nil;
 }
+
+int32_t lb_has_full_access(void);
 
 static void lb_send(int command) { blood_ui_post_event(g_host, EV_MENU, (uint64_t)command, 0, 0); }
 
@@ -225,6 +228,17 @@ void lb_install(uint64_t host) {
                                                                          queue:NSOperationQueue.mainQueue
                                                                     usingBlock:^(NSNotification *n) { lb_send(CMD_SYSTEM); }];
         }
+
+        // Access may also be given without our guide, or after it was closed.
+        [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidBecomeActiveNotification
+                                                        object:nil
+                                                         queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(NSNotification *n) {
+            static bool had_access;
+            if (had_access || !lb_has_full_access()) return;
+            had_access = true;
+            lb_send(CMD_SYSTEM);
+        }];
 
         g_responder = [[LBResponder alloc] init];
         g_responder.nextResponder = win.nextResponder;
@@ -445,19 +459,259 @@ int64_t lb_volumes(uint8_t *out, size_t cap) {
     }
 }
 
-// Only apps with Full Disk Access can open this file, and trying does not make macOS ask.
+// MARK: Full Disk Access
+
+// macOS has no way to ask whether an app has Full Disk Access, so this tries what only such an app can read.
+// Trying makes macOS neither ask nor complain. Before 27.3, a refused `open` of the first file also puts the app
+// into the list in System Settings. The second one is gone since macOS 27, which the folder makes up for.
 int32_t lb_has_full_access(void) {
     @autoreleasepool {
-        NSString *path = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/com.apple.TCC/TCC.db"];
-        int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
-        if (fd >= 0) close(fd);
-        return fd >= 0;
+        NSString *library = [NSHomeDirectory() stringByAppendingPathComponent:@"Library"];
+        for (NSString *path in @[ @"/Library/Application Support/com.apple.TCC/TCC.db",
+                                  [library stringByAppendingPathComponent:@"Application Support/com.apple.TCC/TCC.db"] ]) {
+            int fd = open(path.fileSystemRepresentation, O_RDONLY | O_CLOEXEC);
+            if (fd < 0) continue;
+            close(fd);
+            return 1;
+        }
+        return [NSFileManager.defaultManager contentsOfDirectoryAtPath:[library stringByAppendingPathComponent:@"Safari"] error:nil] != nil;
     }
 }
 
-void lb_open_privacy_settings(void) {
+// Text with its **important** parts in bold.
+static NSAttributedString *marked(NSString *text) {
+    NSMutableAttributedString *out = [[NSMutableAttributedString alloc] init];
+    NSArray<NSString *> *parts = [text componentsSeparatedByString:@"**"];
+    for (NSUInteger i = 0; i < parts.count; i++) {
+        NSFont *font = i % 2 ? [NSFont boldSystemFontOfSize:NSFont.systemFontSize] : [NSFont systemFontOfSize:NSFont.systemFontSize];
+        [out appendAttributedString:[[NSAttributedString alloc] initWithString:parts[i]
+                                                                    attributes:@{ NSFontAttributeName : font, NSForegroundColorAttributeName : NSColor.labelColor }]];
+    }
+    return out;
+}
+
+// What to do in System Settings, in the words of its buttons. Since 27.3, macOS lists no app by itself, its link ends
+// one page before the list, and it offers folders before the whole disk. An app that is in the list and still has no
+// access is an older version of this one.
+static NSArray<NSString *> *access_steps(BOOL is_new_flow) {
+    BOOL is_in_applications = [NSBundle.mainBundle.bundlePath.stringByDeletingLastPathComponent isEqualToString:@"/Applications"];
+    NSString *add = is_in_applications ? @"Click **+** and choose Leafblower in Applications." : @"Click **+**, press **⇧⌘G**, and paste the path of Leafblower.";
+    if (!is_new_flow) {
+        return @[ @"Turn on the switch next to **Leafblower**. Is it on already? Then remove Leafblower with **−**.",
+                  [@"Not in the list? " stringByAppendingString:add],
+                  @"If macOS wants to quit Leafblower, choose **Later**." ];
+    }
+    return @[ @"Click **Full Disk Access**.",
+              [add stringByAppendingString:@" Is it in the list already? Then remove it with **−** first."],
+              @"Click **Bypass System Protections**, not Choose Folders.",
+              @"Click **OK** next to each item, then **Turn On Full Disk Access**, and enter your password.",
+              @"If macOS wants to quit Leafblower, choose **Quit Later**." ];
+}
+
+static const CGFloat GUIDE_WIDTH = 340, GUIDE_PAD = 20;
+
+// Stays next to System Settings, says what to click there, and goes away by itself once it worked.
+@interface LBAccessGuide : NSObject <NSWindowDelegate>
+@property(nonatomic) NSPanel *panel;
+@property(nonatomic) NSTimer *timer;
+@property(nonatomic) NSProgressIndicator *spinner;
+@property(nonatomic) NSTextField *status;
+@property(nonatomic) NSButton *reopen;
+@property(nonatomic) NSRect settings;
+@property(nonatomic) NSUInteger ticks;
+@property(nonatomic) BOOL is_probing;
+@end
+
+static LBAccessGuide *g_guide;
+
+@implementation LBAccessGuide
+- (NSView *)contentForNewFlow:(BOOL)is_new_flow {
+    NSImageView *icon = [NSImageView imageViewWithImage:NSApp.applicationIconImage];
+    [icon.widthAnchor constraintEqualToConstant:40].active = YES;
+    [icon.heightAnchor constraintEqualToConstant:40].active = YES;
+    NSTextField *title = [NSTextField wrappingLabelWithString:@"Give Leafblower Full Disk Access"];
+    title.font = [NSFont boldSystemFontOfSize:15];
+    NSStackView *head = [NSStackView stackViewWithViews:@[ icon, title ]];
+
+    NSGridView *steps = [NSGridView gridViewWithNumberOfColumns:2 rows:0];
+    steps.columnSpacing = 8;
+    steps.rowSpacing = 10;
+    steps.rowAlignment = NSGridRowAlignmentFirstBaseline;
+    NSUInteger n = 0;
+    for (NSString *step in access_steps(is_new_flow)) {
+        NSTextField *number = [NSTextField labelWithString:[NSString stringWithFormat:@"%lu.", ++n]];
+        number.textColor = NSColor.secondaryLabelColor;
+        NSTextField *text = [NSTextField wrappingLabelWithString:@""];
+        text.attributedStringValue = marked(step);
+        text.preferredMaxLayoutWidth = GUIDE_WIDTH - 2 * GUIDE_PAD - 24;
+        [steps addRowWithViews:@[ number, text ]];
+    }
+    [steps columnAtIndex:0].width = 16;
+    [steps columnAtIndex:0].xPlacement = NSGridCellPlacementTrailing;
+
+    self.spinner = [[NSProgressIndicator alloc] init];
+    self.spinner.style = NSProgressIndicatorStyleSpinning;
+    self.spinner.controlSize = NSControlSizeSmall;
+    [self.spinner startAnimation:nil];
+    self.status = [NSTextField wrappingLabelWithString:@"Waiting for access…"];
+    self.status.textColor = NSColor.secondaryLabelColor;
+    [self.status setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [self.status setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationHorizontal];
+    self.reopen = [NSButton buttonWithTitle:@"Reopen" target:self action:@selector(reopen:)];
+    self.reopen.hidden = YES;
+    NSButton *copy = [NSButton buttonWithTitle:@"Copy Path" target:self action:@selector(copyPath:)];
+    copy.toolTip = @"Copies where Leafblower is, for ⇧⌘G in the window that + opens";
+    NSStackView *foot = [NSStackView stackViewWithViews:@[ self.spinner, self.status, copy, self.reopen ]];
+
+    NSStackView *all = [NSStackView stackViewWithViews:@[ head, steps, foot ]];
+    all.orientation = NSUserInterfaceLayoutOrientationVertical;
+    all.alignment = NSLayoutAttributeLeading;
+    all.spacing = 16;
+    all.edgeInsets = NSEdgeInsetsMake(GUIDE_PAD, GUIDE_PAD, GUIDE_PAD, GUIDE_PAD);
+    [all.widthAnchor constraintEqualToConstant:GUIDE_WIDTH].active = YES;
+    [foot.widthAnchor constraintEqualToConstant:GUIDE_WIDTH - 2 * GUIDE_PAD].active = YES;
+    return all;
+}
+
+- (void)show {
+    if (self.panel) return;
+    self.panel = [[NSPanel alloc] initWithContentRect:NSZeroRect
+                                            styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskUtilityWindow | NSWindowStyleMaskNonactivatingPanel
+                                              backing:NSBackingStoreBuffered
+                                                defer:YES];
+    self.panel.title = @"Full Disk Access";
+    self.panel.releasedWhenClosed = NO;
+    self.panel.hidesOnDeactivate = NO;
+    self.panel.level = NSFloatingWindowLevel;
+    self.panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+    self.panel.delegate = self;
+    NSView *content = [self contentForNewFlow:[NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){ 27, 3, 0 }]];
+    self.panel.contentView = content;
+    [self.panel setContentSize:content.fittingSize];
+    self.settings = NSZeroRect;
+    self.ticks = 0;
+    self.timer = [NSTimer timerWithTimeInterval:0.5 target:self selector:@selector(tick:) userInfo:nil repeats:YES];
+    [NSRunLoop.mainRunLoop addTimer:self.timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)windowWillClose:(NSNotification *)note {
+    [self.timer invalidate];
+    self.timer = nil;
+    self.panel = nil;
+}
+
+- (void)tick:(NSTimer *)timer {
+    if (lb_has_full_access()) {
+        [self.panel close];
+        lb_send(CMD_SYSTEM);
+        [main_window() makeKeyAndOrderFront:nil];
+        [NSApp activate];
+        return;
+    }
+    self.ticks++;
+    BOOL is_open = [self follow];
+    // Without System Settings there is nothing left to explain. It gets five seconds to open.
+    if (!is_open && self.ticks > 10 && self.reopen.hidden) {
+        [self.panel close];
+        return;
+    }
+    if (self.ticks % 6 == 0 && self.reopen.hidden && !self.is_probing) [self probe];
+}
+
+// Puts the panel next to the window of System Settings whenever that has moved. Whether System Settings runs.
+- (BOOL)follow {
+    pid_t pid = [NSRunningApplication runningApplicationsWithBundleIdentifier:@"com.apple.systempreferences"].firstObject.processIdentifier;
+    if (pid <= 0) return NO;
+    NSArray<NSDictionary *> *windows = CFBridgingRelease(CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID));
+    CGRect largest = CGRectZero;
+    for (NSDictionary *w in windows) {
+        CGRect r;
+        if ([w[(id)kCGWindowOwnerPID] intValue] != pid || [w[(id)kCGWindowLayer] intValue] != 0) continue;
+        if (!CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)w[(id)kCGWindowBounds], &r)) continue;
+        if (r.size.width * r.size.height > largest.size.width * largest.size.height) largest = r;
+    }
+    if (CGRectIsEmpty(largest) || NSEqualRects(largest, self.settings)) return YES;
+    self.settings = largest;
+
+    // The window list counts from the top of the first screen, AppKit from its bottom.
+    NSRect beside = largest;
+    beside.origin.y = NSMaxY(NSScreen.screens.firstObject.frame) - CGRectGetMaxY(largest);
+    NSScreen *screen = NSScreen.mainScreen;
+    for (NSScreen *s in NSScreen.screens) {
+        if (NSPointInRect(NSMakePoint(NSMidX(beside), NSMidY(beside)), s.frame)) screen = s;
+    }
+    NSRect room = screen.visibleFrame;
+    NSSize size = self.panel.frame.size;
+    CGFloat x = NSMaxX(beside) + 12;
+    if (x + size.width > NSMaxX(room)) x = NSMinX(beside) - 12 - size.width;
+    if (x < NSMinX(room)) x = NSMaxX(room) - size.width;
+    CGFloat y = MAX(MIN(NSMaxY(beside), NSMaxY(room)) - size.height, NSMinY(room));
+    [self.panel setFrameOrigin:NSMakePoint(x, y)];
+    [self.panel orderFrontRegardless];
+    return YES;
+}
+
+// macOS may hold on to a refusal for as long as a process runs. A new process of ours has the same access and no
+// such memory, so if that one can read the folder, all that is missing is to reopen the app.
+- (void)probe {
+    NSTask *ls = [[NSTask alloc] init];
+    ls.executableURL = [NSURL fileURLWithPath:@"/bin/ls"];
+    ls.arguments = @[ [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Safari"] ];
+    ls.standardOutput = NSFileHandle.fileHandleWithNullDevice;
+    ls.standardError = NSFileHandle.fileHandleWithNullDevice;
+    ls.terminationHandler = ^(NSTask *task) {
+        BOOL can_read = task.terminationStatus == 0;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.is_probing = NO;
+            if (can_read && self.panel && !lb_has_full_access()) [self offerReopen];
+        });
+    };
+    self.is_probing = [ls launchAndReturnError:nil];
+}
+
+- (void)offerReopen {
+    self.spinner.hidden = YES;
+    self.reopen.hidden = NO;
+    self.reopen.keyEquivalent = @"\r";
+    self.status.textColor = NSColor.labelColor;
+    self.status.stringValue = @"Access is on. macOS applies it once Leafblower reopens.";
+    [self.panel setContentSize:self.panel.contentView.fittingSize];
+}
+
+- (void)reopen:(id)sender {
+    NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+    config.createsNewApplicationInstance = YES;
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:NSBundle.mainBundle.bundleURL
+                                        configuration:config
+                                    completionHandler:^(NSRunningApplication *app, NSError *error) {
+        // Closing the window waits for a move to the Trash that is still going on.
+        if (app) dispatch_async(dispatch_get_main_queue(), ^{ [main_window() performClose:nil]; });
+    }];
+}
+
+- (void)copyPath:(id)sender {
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:NSBundle.mainBundle.bundlePath forType:NSPasteboardTypeString];
+}
+@end
+
+// Opens System Settings, and next to it what to do there. `lb_send(CMD_SYSTEM)` follows once it worked.
+void lb_guide_to_full_access(void) {
     @autoreleasepool {
+        // From the disk image, or where macOS runs apps that were never moved out of Downloads, the access
+        // would belong to a place that is gone next time. Both are read-only.
+        struct statfs disk;
+        if (statfs(NSBundle.mainBundle.bundleURL.fileSystemRepresentation, &disk) == 0 && (disk.f_flags & MNT_RDONLY)) {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"Move Leafblower to your Applications folder first";
+            alert.informativeText = @"macOS gives Full Disk Access to an app in one place. Drag Leafblower to Applications, open it from there, and try again.";
+            [alert runModal];
+            return;
+        }
+        (void)lb_has_full_access();
         [NSWorkspace.sharedWorkspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"]];
+        if (!g_guide) g_guide = [[LBAccessGuide alloc] init];
+        [g_guide show];
     }
 }
 

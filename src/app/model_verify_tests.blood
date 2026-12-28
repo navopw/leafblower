@@ -26,6 +26,7 @@ enum Act {
     BeginScan
     Progress
     EndScan(bool)
+    GainAccess
 }
 
 const TYPED: [str; 7] = ["", "a", "al", "alpha", "ALPHA", "  ", "zz"]
@@ -81,7 +82,7 @@ fn padded(t: leafblower.tree.Tree) -> leafblower.tree.Tree {
 }
 
 fn World.new(move disk: leafblower.tree.Tree, uses_par: bool) -> World {
-    let a = App { home: "/Users/stan", now_ns: 1, is_calm: true, uses_par }
+    let a = App { home: "/Users/stan", now_ns: 1, is_calm: true, uses_par, has_full_access: false }
     a.begin_scan("/Users/stan")
     a.end_scan(.Ok(disk.clone()))
     World { app: move a, disk: move disk }
@@ -112,6 +113,7 @@ fn World.act(mut w: World, act: Act) needs { std.tasks.Tasks } {
             names: std.bytes.Bytes.from_vec(std.bytes.of_str("stan")), items: 2, bytes: 14, near: 1
         })
         .EndScan(works) => if w.app.phase == .Scanning { w.app.end_scan(if works { .Ok(w.disk.clone()) } else { .Err(.Cancelled) }) }
+        .GainAccess => w.app.gain_access()
     }
 }
 
@@ -341,7 +343,7 @@ fn some_act(mut t: std.Tape, folders: u64) -> Act {
         20 => if t.bool() { .RunInsightPar } else { .RunSearchPar }
         21 | 22 => .Answer(t.pick(5) > 0)
         23 => .Resize(t.bool())
-        24 => if t.pick(3) == 0 { .BeginScan } else { .Progress }
+        24 => match t.pick(4) { 0 => .BeginScan, 1 => .GainAccess, _ => .Progress }
         _ => .EndScan(t.pick(4) > 0)
     }
 }
@@ -391,7 +393,7 @@ test "no order of clicks, keys and late answers breaks the app" {
 }
 
 test "a list that waits for the next frame never offers the rows from before" {
-    verify.simulate("app on a huge tree", .{ seed: 32, trials: 60 }) { mut t, mut reach =>
+    verify.simulate("app on a huge tree", .{ seed: 32, trials: 150 }) { mut t, mut reach =>
         provide { std.tasks.Tasks.Deterministic } {
             let disk = small_disk()
             let ids = disk.len()
