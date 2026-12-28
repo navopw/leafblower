@@ -58,8 +58,8 @@ pub fn work_until_quit(
 }
 
 /// Checks a batch of selected items in parallel (up to 8 workers), reusing one 64 KiB scratch
-/// buffer per worker and preserving the original order. Single or few huge folders fan out their
-/// subdirectory walks across workers via `judge_par` without nested worker pools.
+/// buffer per worker and preserving the original order. Large folders fan out their subdirectory
+/// walks across workers via `judge_par` without nested worker pools.
 priv fn judge_batch(move items: Vec<leafblower.trash.Item>, home: str, stop: std.sync.Atomic<bool>) -> Vec<leafblower.trash.Verdict> needs { leafblower.disk.Sys, leafblower.mac.Shared, std.tasks.Tasks } {
     let n = items.len()
     if n == 0 { return [] }
@@ -85,17 +85,8 @@ priv fn judge_batch(move items: Vec<leafblower.trash.Item>, home: str, stop: std
     let ordered: Vec<Option<leafblower.trash.Verdict>> = []
     ordered.reserve(n)
     for _i in 0..n { ordered.push(.None) }
-    // When there are enough large items to saturate all workers directly, run every item in one
-    // parallel batch; otherwise run small items in parallel and fan out each large folder across cores.
-    let batch_idx: Vec<u64> = if large_idx.len() >= cap {
-        let all: Vec<u64> = Vec.with_capacity<u64>(n)
-        for i in 0..n { all.push(i) }
-        move all
-    } else {
-        move small_idx
-    }
-    if !batch_idx.is_empty() {
-        let bn = batch_idx.len()
+    if !small_idx.is_empty() {
+        let bn = small_idx.len()
         let workers = if bn < cap { bn } else { cap }
         let next: Atomic<u64> = Atomic.new(0)
         let results = std.tasks.run_workers<Vec<(u64, leafblower.trash.Verdict)>>(workers) { _w =>
@@ -105,7 +96,7 @@ priv fn judge_batch(move items: Vec<leafblower.trash.Item>, home: str, stop: std
                 if stop.load(.Relaxed) { break }
                 let pos = next.fetch_add(1, .Relaxed)
                 if pos >= bn { break }
-                let idx = batch_idx[pos]
+                let idx = small_idx[pos]
                 let v = leafblower.trash.judge_with(items[idx].clone(), home, stop, mut scratch)
                 if v.refused is .None && !v.is_synced { v.is_synced = leafblower.mac.is_in_icloud(v.item.path) }
                 local.push((idx, move v))
@@ -119,13 +110,11 @@ priv fn judge_batch(move items: Vec<leafblower.trash.Item>, home: str, stop: std
             }
         }
     }
-    if large_idx.len() < cap {
-        for idx in large_idx {
-            if stop.load(.Relaxed) { return [] }
-            let v = leafblower.trash.judge_par(items[idx].clone(), home, stop)
-            if v.refused is .None && !v.is_synced { v.is_synced = leafblower.mac.is_in_icloud(v.item.path) }
-            ordered[idx] = .Some(move v)
-        }
+    for idx in large_idx {
+        if stop.load(.Relaxed) { return [] }
+        let v = leafblower.trash.judge_par(items[idx].clone(), home, stop)
+        if v.refused is .None && !v.is_synced { v.is_synced = leafblower.mac.is_in_icloud(v.item.path) }
+        ordered[idx] = .Some(move v)
     }
     if stop.load(.SeqCst) { return [] }
     let out: Vec<leafblower.trash.Verdict> = Vec.with_capacity<leafblower.trash.Verdict>(n)

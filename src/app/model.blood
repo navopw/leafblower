@@ -334,6 +334,10 @@ pub fn App.refresh(mut a: App) {
     let need_insight = a.insight.folder != a.at || a.insight.is_stale || (a.tab is .Largest && a.insight_filter != a.filter)
     if need_insight {
         if a.uses_par && a.at == 0 && a.tree.removed == 0 && a.tree.len() >= leafblower.tree.PAR_MIN {
+            // Clear stale rows immediately so same-batch keys (Cmd+A, Step) cannot act on the previous list.
+            a.rows.clear()
+            a.rows_total = 0
+            a.cache_rows()
             a.wants.push(.InsightPar)
             return
         }
@@ -526,6 +530,10 @@ pub fn App.search(mut a: App) {
     let can_refine = !a.last_query.is_empty() && a.found_total <= FOUND && !trimmed.is_empty()
         && contains_ascii_ci(trimmed, a.last_query)
     if !can_refine && a.uses_par && a.at == 0 && a.tree.removed == 0 && a.tree.len() >= leafblower.tree.PAR_MIN {
+        // Drop stale hits immediately so same-batch keys or refinements cannot act on the old search list.
+        a.found.clear()
+        a.found_total = 0
+        a.last_query = ""
         a.wants.push(.SearchPar)
         return
     }

@@ -228,7 +228,9 @@ test "parallel streaming judge matches serial judge across nested subdirs, clone
         let t = leafblower.scan.test_scan(home, home)
         let it = item(t, leafblower.scan.test_find(t, "big"))
         let v_seq = judge(it.clone(), home, Atomic.new(false))
-        let v_par = judge_with_workers(it.clone(), home, Atomic.new(false), 4)
+        let par_item = it.clone()
+        par_item.items = PAR_INSPECT_MIN
+        let v_par = judge_par(move par_item, home, Atomic.new(false))
         assert v_par.refused is .None && !v_par.is_changed && v_par.is_changed == v_seq.is_changed
         assert v_par.is_shared && v_par.is_shared == v_seq.is_shared
         assert v_par.is_incomplete == v_seq.is_incomplete
@@ -237,7 +239,15 @@ test "parallel streaming judge matches serial judge across nested subdirs, clone
         leafblower.disk.test_file(home, "big/sub_9/nested/added.txt", 10)?
         let v_changed = judge_with_workers(it.clone(), home, Atomic.new(false), 4)
         assert v_changed.refused is .None && v_changed.is_changed
-        // Pre-cancelled stop exits cleanly without hanging.
-        let _ = judge_with_workers(move it, home, Atomic.new(true), 4)
+        // Concurrent cancellation during parallel walk exits cleanly without hanging or leaking fds.
+        let stop = Atomic.new(false)
+        scope {
+            let cancel = fork {
+                for _k in 0..500u64 { let _ = stop.load(.Relaxed) }
+                stop.store(true, .SeqCst)
+            }
+            let _ = judge_with_workers(move it, home, stop, 4)
+            std.tasks.Task.join_ok(move cancel)
+        }
     }
 }

@@ -607,12 +607,20 @@ test "deferred parallel insight and search work when ready, and safely no-op aft
         assert a.wants.is_empty()
         a.update(.Filter(.Code))
         assert a.wants.len() == 1 && a.wants[0] is .InsightPar
+        // Same-batch Cmd+A before `run_insight_par` must not select stale unfiltered rows.
+        a.update(.All)
+        assert a.rows.is_empty() && a.selection.is_empty()
         a.run_insight_par()
         assert a.rows.len() == leafblower.tree.LARGEST
-        // Deferred SearchPar runs on large trees when querying.
+        a.update(.All)
+        assert a.selection.len() == leafblower.tree.LARGEST
+        // Deferred SearchPar runs on large trees when querying, clearing stale hits before fulfil.
         a.wants.clear()
         a.update(.Query("module"))
         assert a.wants.len() == 1 && a.wants[0] is .SearchPar
+        a.selection.clear()
+        a.update(.All)
+        assert a.rows.is_empty() && a.selection.is_empty()
         a.run_search_par()
         assert a.found_total == 6_600 && !a.rows.is_empty()
         // If a rescan starts in the same event batch as a queued InsightPar or SearchPar, both must no-op without panicking.
@@ -626,5 +634,49 @@ test "deferred parallel insight and search work when ready, and safely no-op aft
         a.run_insight_par()
         a.run_search_par()
         assert a.phase == .Scanning && a.tree.is_empty() && a.rows.is_empty()
+    }
+}
+
+test "judge_batch preserves order for single large, mixed, and many large folders" {
+    provide { std.sys.Host, leafblower.disk.Sys, leafblower.mac.Shared, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        for i in 0..9u64 {
+            leafblower.disk.test_file(home, "dir_$i/a/f.txt", 1024)?
+            leafblower.disk.test_file(home, "dir_$i/b/g.txt", 1024)?
+        }
+        let t = leafblower.scan.test_scan(home, home)
+        let stop = Atomic.new(false)
+        // Single large folder (`n == 1`) crosses `PAR_INSPECT_MIN` into `judge_par`.
+        let one = leafblower.trash.item(t, leafblower.scan.test_find(t, "dir_0"))
+        one.items = leafblower.trash.PAR_INSPECT_MIN
+        let one_id = one.id
+        let v_one = judge_batch([move one], home, stop)
+        assert v_one.len() == 1 && v_one[0].item.id == one_id && v_one[0].refused is .None && !v_one[0].is_changed
+        // Mixed small + large batch preserves exact input order.
+        let mixed: Vec<leafblower.trash.Item> = []
+        let mixed_ids: Vec<u32> = []
+        for i in 0..4u64 {
+            let it = leafblower.trash.item(t, leafblower.scan.test_find(t, "dir_$i"))
+            if i % 2 == 1 { it.items = leafblower.trash.PAR_INSPECT_MIN }
+            mixed_ids.push(it.id)
+            mixed.push(move it)
+        }
+        let v_mixed = judge_batch(move mixed, home, stop)
+        assert v_mixed.len() == 4
+        for i in 0..4u64 { assert v_mixed[i].item.id == mixed_ids[i] && v_mixed[i].refused is .None && !v_mixed[i].is_changed }
+        // Many large folders (>= 8) all route through `judge_par` and preserve exact order.
+        let many: Vec<leafblower.trash.Item> = []
+        let many_ids: Vec<u32> = []
+        for i in 0..9u64 {
+            let it = leafblower.trash.item(t, leafblower.scan.test_find(t, "dir_$i"))
+            it.items = leafblower.trash.PAR_INSPECT_MIN
+            many_ids.push(it.id)
+            many.push(move it)
+        }
+        let v_many = judge_batch(move many, home, stop)
+        assert v_many.len() == 9
+        for i in 0..9u64 { assert v_many[i].item.id == many_ids[i] && v_many[i].refused is .None && !v_many[i].is_changed }
     }
 }
