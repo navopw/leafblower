@@ -680,3 +680,26 @@ test "judge_batch preserves order for single large, mixed, and many large folder
         for i in 0..9u64 { assert v_many[i].item.id == many_ids[i] && v_many[i].refused is .None && !v_many[i].is_changed }
     }
 }
+
+test "access that comes while the app runs is used without starting it again" {
+    let a = App { home: "/Users/stan", now_ns: 1, has_full_access: false }
+    a.gain_access()
+    assert a.has_full_access && a.wants.is_empty() && a.toast is .None
+
+    // A scan that runs starts over, since it has already passed closed folders.
+    a.has_full_access = false
+    a.begin_scan("/Users/stan")
+    a.gain_access()
+    let again = match a.wants[0] { .Scan(root) => root.clone(), _ => "" }
+    assert a.wants.len() == 1 && again == "/Users/stan"
+
+    // A map that is done stays as it is, and says how to complete it. Once is enough.
+    a.wants.clear()
+    a.has_full_access = false
+    a.phase = .Ready
+    a.gain_access()
+    assert a.wants.is_empty() && a.phase == .Ready && !(a.toast is .None)
+    a.toast = .None
+    a.gain_access()
+    assert a.toast is .None
+}

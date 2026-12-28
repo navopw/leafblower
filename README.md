@@ -34,13 +34,14 @@ clicks get you there, and what you don't need goes to the Trash. Changed your mi
 3. Open it. macOS blocks the first launch, because the app is not notarized by Apple. Go to *System Settings →
    Privacy & Security*, scroll down, and click *Open Anyway*. You only do this once.
 
-It runs on macOS 15 or later, on Apple silicon and Intel. To see everything, also allow Leafblower under
-*Privacy & Security → Full Disk Access*.
+It runs on macOS 15 or later, on Apple silicon and Intel. To see everything, it needs Full Disk Access: click *Allow…*
+at the bottom of the first screen. Leafblower opens the right settings, shows next to them what to click, and notices by
+itself once it has access.
 
 From version 2.3 on, Leafblower updates itself. The second time you open it, it asks whether it may look for new
 versions on GitHub once a day and install them when you quit. You can change both in the *Leafblower* menu.
-*Full Disk Access* stays on after these updates. Only if you gave it to version 2.2 or older, remove Leafblower there
-and add it again, once.
+*Full Disk Access* stays on after these updates. Only if you gave it to version 2.2 or older, click *Allow…* again,
+remove Leafblower from the list with *−*, and add it again, once.
 
 ## Find your way
 

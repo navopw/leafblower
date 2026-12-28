@@ -275,6 +275,7 @@ fn Desk.menu(mut d: Desk, c: leafblower.mac.Command) needs { ui.WindowHost, leaf
             d.app.is_dark = leafblower.mac.is_dark()
             d.app.is_glass = wants_glass(d.sh)
             dress(mut d.sh, d.app)
+            if leafblower.mac.has_full_access() { d.app.gain_access() }
             d.scene.invalidate()
         }
         .Dropped => if leafblower.mac.dropped() is .Some(path) { if d.app.dialog is .None { d.app.wants.push(.Scan(path)) } }
@@ -350,7 +351,7 @@ fn Desk.fulfil(mut d: Desk, asks: std.sync.Channel<Ask>, wanted: std.sync.Atomic
                 }
                 let _ = d.sh.clipboard_write(text)
             }
-            .PrivacySettings => leafblower.mac.open_privacy_settings()
+            .PrivacySettings => leafblower.mac.guide_to_full_access()
             // Coalesce repeated parallel query/insight requests within the same poll batch.
             .SearchPar => need_search = true
             .InsightPar => need_insight = true

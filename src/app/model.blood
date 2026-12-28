@@ -971,6 +971,19 @@ pub fn App.put_back(mut a: App, scan: u64, ids: Vec<u32>, failed: Vec<str>) {
     a.say(Toast { text: move text, is_error: !failed.is_empty() })
 }
 
+/// Full Disk Access came while the app was running.
+pub fn App.gain_access(mut a: App) {
+    if a.has_full_access { return }
+    a.has_full_access = true
+    match a.phase {
+        .Welcome => {}
+        // What it has counted so far lacks the folders that were closed.
+        .Scanning => a.wants.push(.Scan(a.root.clone()))
+        // Starting over would lose the place and the selection, so that is up to the user.
+        .Ready => a.say(Toast { text: "Leafblower has Full Disk Access now. ⌘R scans again and counts everything." })
+    }
+}
+
 pub fn App.say(mut a: App, move t: Toast) {
     a.toast = .Some(Toast { until_ns: a.now_ns + TOAST_NS, ..t })
 }

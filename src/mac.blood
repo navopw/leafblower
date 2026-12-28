@@ -18,7 +18,7 @@ pub extern service Native {
     priv fn capacity(@ptr path: [u8], mut total: u64, mut available: u64) -> i32 = "lb_capacity"
     priv fn volumes(mut out: [u8]) -> i64 = "lb_volumes"
     priv fn has_full_access() -> i32 = "lb_has_full_access"
-    priv fn open_privacy_settings() = "lb_open_privacy_settings"
+    priv fn guide_to_full_access() = "lb_guide_to_full_access"
     priv fn clear_tips() = "lb_clear_tips"
     priv fn tip(x: f64, y: f64, w: f64, h: f64, @ptr text: [u8]) = "lb_tip"
     priv fn setting(which: i32, fallback: i32) -> i32 = "lb_setting"
@@ -37,7 +37,7 @@ pub shareable extern service Shared {
 pub enum Command {
     None, Open, Rescan, Trash, QuickLook, Reveal, CopyPath, Back, Forward, Up, Enter, Home, Find
     Inspector, ZoomIn, ZoomOut, Dropped
-    /// Light or dark, accessibility settings, or the mounted volumes changed.
+    /// Light or dark, accessibility settings, the mounted volumes, or Full Disk Access changed.
     System
     Clear, Sidebar
 }
@@ -67,7 +67,8 @@ pub fn reduces_motion() -> bool needs { Native } { Native.reduces_motion() != 0 
 pub fn see_through(on: bool) needs { Native } { Native.see_through(if on { 1 } else { 0 }) }
 pub fn reduces_transparency() -> bool needs { Native } { Native.reduces_transparency() != 0 }
 pub fn has_full_access() -> bool needs { Native } { Native.has_full_access() != 0 }
-pub fn open_privacy_settings() needs { Native } { Native.open_privacy_settings() }
+/// Opens System Settings with a panel next to it that says what to do. `Command.System` comes once it worked.
+pub fn guide_to_full_access() needs { Native } { Native.guide_to_full_access() }
 
 pub fn clear_tips() needs { Native } { Native.clear_tips() }
 
