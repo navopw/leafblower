@@ -65,6 +65,7 @@ xcrun actool "$PWD/assets/Leafblower.icon" --compile "$PWD/$app/Contents/Resourc
   --platform macosx --target-device mac --minimum-deployment-target 15.0 \
   --output-partial-info-plist "$PWD/build/icon-info.plist" --errors --warnings > /dev/null
 codesign --force --sign "$identity" "$app"
+codesign --verify --deep --strict "$app"
 echo "Built $app"
 
 if [ -n "${1:-}" ]; then
