@@ -129,6 +129,7 @@ pub fn open(start: Start) -> u8
     if !sh.is_open() { return 2 }
     let host = sh.host_handle()
     leafblower.mac.install(host)
+    if !start.is_sandbox { leafblower.mac.start_updates() }
     app.is_glass = wants_glass(sh)
     dress(mut sh, app)
     app.is_calm = leafblower.mac.reduces_motion()

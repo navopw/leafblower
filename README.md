@@ -37,6 +37,10 @@ clicks get you there, and what you don't need goes to the Trash. Changed your mi
 It runs on macOS 15 or later, on Apple silicon and Intel. To see everything, also allow Leafblower under
 *Privacy & Security → Full Disk Access*.
 
+From version 2.3 on, Leafblower updates itself. The second time you open it, it asks whether it may look for new
+versions on GitHub once a day and install them when you quit. You can change both in the *Leafblower* menu.
+After an update, macOS no longer recognises the app: remove Leafblower from *Full Disk Access* and add it again.
+
 ## Find your way
 
 | To do this | Use |
@@ -120,7 +124,7 @@ flowchart LR
 | `kind` `layout` | What a file is, and where its tile goes |
 | `trash` | What may be moved, and moving it |
 | `app/` | `model` is the logic, `view` and `paint` draw, `run` is the event loop, `work` the background thread |
-| `mac`, `../mac/` | What needs AppKit: the Trash, menus, Quick Look, dropped folders |
+| `mac`, `../mac/` | What needs AppKit: the Trash, menus, Quick Look, dropped folders, updates with [Sparkle](https://sparkle-project.org) |
 
 Leafblower up to [1.0.7](https://github.com/navopw/leafblower/tree/v1.0.7) was written in Swift. Version 2
 is a rewrite from scratch.

@@ -1,5 +1,5 @@
 // What only AppKit can do, behind plain C calls for `src/mac.blood`: the Trash, menus, Quick Look,
-// the folder picker, and folders dropped on the app. Everything here runs on the main thread,
+// the folder picker, folders dropped on the app, and updates. Everything here runs on the main thread,
 // except lb_trash and lb_is_in_icloud.
 #if !__has_feature(objc_arc)
 #error "needs -fobjc-arc"
@@ -24,6 +24,7 @@ enum {
 };
 
 static uint64_t g_host;
+static __weak NSWindow *g_window;
 static NSString *g_dropped;
 
 static int64_t copy_out(NSString *s, uint8_t *out, size_t cap) {
@@ -41,6 +42,8 @@ static NSURL *url_of(const char *path) {
 static void lb_send(int command) { blood_ui_post_event(g_host, EV_MENU, (uint64_t)command, 0, 0); }
 
 static NSWindow *main_window(void) {
+    // Sparkle opens windows with a title too.
+    if (g_window) return g_window;
     for (NSWindow *w in NSApp.windows) {
         if ((w.styleMask & NSWindowStyleMaskTitled) && ![w isKindOfClass:NSPanel.class]) return w;
     }
@@ -208,6 +211,7 @@ void lb_install(uint64_t host) {
         g_host = host;
         NSWindow *win = main_window();
         if (!win || g_target) return;
+        g_window = win;
         g_target = [[LBTarget alloc] init];
         g_target.enabled = ~0u;
         build_menus();
@@ -260,6 +264,62 @@ void lb_install(uint64_t host) {
         }];
         [win setFrameUsingName:@"LeafblowerMain"];
         [win setFrameAutosaveName:@"LeafblowerMain"];
+    }
+}
+
+// MARK: Updates
+
+// The part of Sparkle that is used here. It is loaded and not linked, so that tests and tools, which
+// have no app around them, run without it.
+@protocol LBUpdater <NSObject>
+@property(nonatomic) BOOL automaticallyChecksForUpdates;
+@property(nonatomic) BOOL automaticallyDownloadsUpdates;
+@property(nonatomic, readonly) BOOL allowsAutomaticUpdates;
+@end
+@protocol LBUpdaterController <NSObject>
+@property(nonatomic, readonly) id<LBUpdater> updater;
+- (instancetype)initWithStartingUpdater:(BOOL)start updaterDelegate:(id)updater userDriverDelegate:(id)driver;
+- (void)checkForUpdates:(id)sender;
+@end
+
+@interface LBUpdates : NSObject <NSMenuItemValidation>
+@property(nonatomic) id<LBUpdaterController> sparkle;
+@end
+
+@implementation LBUpdates
+- (void)toggleChecks:(NSMenuItem *)item {
+    id<LBUpdater> updater = self.sparkle.updater;
+    updater.automaticallyChecksForUpdates = !updater.automaticallyChecksForUpdates;
+}
+- (void)toggleInstalls:(NSMenuItem *)item {
+    id<LBUpdater> updater = self.sparkle.updater;
+    updater.automaticallyDownloadsUpdates = !updater.automaticallyDownloadsUpdates;
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    id<LBUpdater> updater = self.sparkle.updater;
+    BOOL is_checks = item.action == @selector(toggleChecks:);
+    item.state = is_checks ? updater.automaticallyChecksForUpdates : updater.automaticallyDownloadsUpdates;
+    return is_checks || updater.allowsAutomaticUpdates;
+}
+@end
+
+static LBUpdates *g_updates;
+
+// Lets Sparkle look for a new version on GitHub, and adds its commands to the app menu. The address
+// and the key that updates are signed with are in assets/Info.plist. Does nothing outside of an app.
+void lb_start_updates(void) {
+    @autoreleasepool {
+        if (g_updates) return;
+        NSURL *url = [NSBundle.mainBundle.privateFrameworksURL URLByAppendingPathComponent:@"Sparkle.framework"];
+        Class controller = [[NSBundle bundleWithURL:url] classNamed:@"SPUStandardUpdaterController"];
+        if (!controller) return;
+        g_updates = [[LBUpdates alloc] init];
+        g_updates.sparkle = [(id<LBUpdaterController>)[controller alloc] initWithStartingUpdater:YES updaterDelegate:nil userDriverDelegate:nil];
+
+        NSMenu *app = NSApp.mainMenu.itemArray.firstObject.submenu;
+        [app insertItemWithTitle:@"Check for Updates…" action:@selector(checkForUpdates:) keyEquivalent:@"" atIndex:1].target = g_updates.sparkle;
+        [app insertItemWithTitle:@"Check for Updates Automatically" action:@selector(toggleChecks:) keyEquivalent:@"" atIndex:2].target = g_updates;
+        [app insertItemWithTitle:@"Install Updates Automatically" action:@selector(toggleInstalls:) keyEquivalent:@"" atIndex:3].target = g_updates;
     }
 }
 

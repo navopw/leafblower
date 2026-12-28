@@ -37,6 +37,7 @@ scan covers up to millions of items and takes seconds.
 - Scan a folder or disk, zoom into folders, filter by kind, search by name, list the largest files and what
   tools can rebuild, Quick Look, show in the Finder, move to the Trash, undo.
 - Moves only what is inside the home folder, and never the folders macOS or apps rely on.
+- Updates itself from GitHub releases, signed, and only if the user agreed. Nothing else uses the network.
 - Uses no CPU at rest. Smallest window: 1000 × 540 points.
 - Words: *Trash*, *Rebuildable*, *Places*, *Kinds*. The interface is in English.
 

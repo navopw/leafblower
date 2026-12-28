@@ -4,6 +4,7 @@ namespace leafblower.mac
 /// Main thread only.
 pub extern service Native {
     priv fn install(host: u64) = "lb_install"
+    priv fn start_updates() = "lb_start_updates"
     priv fn enable(commands: u32) = "lb_enable"
     priv fn item_menu(is_folder: i32, count: i32) -> i32 = "lb_item_menu"
     priv fn take_dropped(mut out: [u8]) -> i64 = "lb_take_dropped"
@@ -57,6 +58,8 @@ pub fn bit(c: Command) -> u32 {
 const PATH_ROOM: u64 = 8192
 
 pub fn install(host: u64) needs { Native } { Native.install(host) }
+/// Looks for new versions from now on, if this runs as an app that has Sparkle in it.
+pub fn start_updates() needs { Native } { Native.start_updates() }
 pub fn enable(commands: u32) needs { Native } { Native.enable(commands) }
 pub fn is_dark() -> bool needs { Native } { Native.is_dark() != 0 }
 pub fn reduces_motion() -> bool needs { Native } { Native.reduces_motion() != 0 }

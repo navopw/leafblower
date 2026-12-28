@@ -24,6 +24,18 @@
     <string>public.app-category.utilities</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>SUFeedURL</key>
+    <string>https://github.com/navopw/leafblower/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>nYyI8N5yS/XwxX+EvCnoFxRoRQoFpG0tKg9lKF0x0RM=</string>
+    <key>SURequireSignedFeed</key>
+    <true/>
+    <key>SURequireFeedBundleIdentifier</key>
+    <true/>
+    <key>SUVerifyUpdateBeforeExtraction</key>
+    <true/>
+    <key>SUAutomaticallyUpdate</key>
+    <true/>
     <key>CFBundleDocumentTypes</key>
     <array>
         <dict>

@@ -19,5 +19,9 @@ A Blood package. `blood guide list` has the language and library topics.
 - For work on the interface there is the `impeccable` skill in `.agents/skills/`. `.claude/skills/impeccable`
   is a link to it, because Claude Code only looks there. Update it with `npx impeccable update`.
 - Command numbers are in `src/mac.blood` and `mac/leafblower_mac.m`. Change both.
-- A release is `./build.sh --dmg` and a GitHub release named like its tag, `v2.0.0`. The file has to be
-  called `Leafblower.dmg`: the README links to `releases/latest/download/Leafblower.dmg`.
+- A release is `./build.sh --release NOTES.md` and a GitHub release named like its tag, `v2.0.0`, with both
+  files from `build/release`. Installed apps read `releases/latest/download/appcast.xml`, so a latest release
+  without it stops updates for everyone. The file has to be called `Leafblower.dmg`: the README links to it.
+- Updates are signed with the Sparkle key in the keychain, account `leafblower`. Its public half is in
+  `assets/Info.plist`. Without the private key no installed app can be updated again, so never replace it,
+  and keep a backup of it outside of this Mac.
