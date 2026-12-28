@@ -21,4 +21,5 @@ Package {
             frameworks: ["AppKit", "Quartz"]
         }
     }
+    test_deps: [Dep { name: "verify", source: .Blood }]
 }

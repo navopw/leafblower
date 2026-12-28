@@ -11,6 +11,9 @@ A Blood package. `blood guide list` has the language and library topics.
   provide `leafblower.mac.SystemTrash`.
 - `leafblower.trash.check` runs right before every move. Keep it that way, and add a test with every
   new rule.
+- `*_verify_tests.blood` hold proofs with Blood's `verify`, in memory only: no disk, no bin. A new rule in
+  `check_path` also goes into `rules` in `src/trash_verify_tests.blood`, and a new action of the app into `Act`
+  in `src/app/model_verify_tests.blood`.
 - The map comes first: nothing lies on top of it, and selecting something never moves it. Corners are round
   only where macOS rounds them, which is the window and the groups in the toolbar. `PRODUCT.md` has the rest.
 - For work on the interface there is the `impeccable` skill in `.agents/skills/`. `.claude/skills/impeccable`
