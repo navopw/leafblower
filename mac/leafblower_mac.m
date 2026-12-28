@@ -583,6 +583,8 @@ static LBAccessGuide *g_guide;
     self.panel.releasedWhenClosed = NO;
     self.panel.hidesOnDeactivate = NO;
     self.panel.level = NSFloatingWindowLevel;
+    // A click on Copy Path must not take the keys from System Settings, where the path and the password go.
+    self.panel.becomesKeyOnlyIfNeeded = YES;
     self.panel.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
     self.panel.delegate = self;
     NSView *content = [self contentForNewFlow:[NSProcessInfo.processInfo isOperatingSystemAtLeastVersion:(NSOperatingSystemVersion){ 27, 3, 0 }]];
