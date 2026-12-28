@@ -2,22 +2,30 @@
 # Builds build/Leafblower.app for this Mac. With --dmg, builds it for Apple silicon and Intel and packs
 # it into build/Leafblower.dmg, which needs Python 3.11 or later. With --release NOTES.md, also puts
 # everything that belongs on GitHub into build/release, with those release notes in the update window.
-# That needs the key for signing updates, which is in the keychain under the account "leafblower".
+# That needs the key for signing updates, which is in the keychain under the account "leafblower", and the
+# certificate "Leafblower Release" with its private key.
 # A relative path to the notes starts at this folder.
 #
-# Set CODESIGN_IDENTITY to a certificate from your keychain, so macOS remembers
-# granted permissions across builds.
+# Other builds are signed ad hoc, and macOS takes each of them for a new app. Set CODESIGN_IDENTITY to a
+# certificate from your keychain, so macOS remembers granted permissions across builds.
 set -euo pipefail
 cd "$(dirname "$0")"
 export PATH="$HOME/.blood/bin:$PATH"
 
 app=build/Leafblower.app
+identity=${CODESIGN_IDENTITY:--}
+# The SHA-1 of the certificate for releases. macOS ties Full Disk Access to it, so with another one everyone
+# has to grant it again. It is not a secret: every release contains the certificate, without the private key.
+release_certificate=9EDECDA5AB9F8F47BBDAD18E5152DA7FBAE2EA85
 notes=
 case "${1:-}" in
   "" | --dmg) ;;
   --release)
     notes=${2:-}
-    [ -f "$notes" ] || { echo "There is no file $notes in $PWD. Usage: ./build.sh --release NOTES.md" >&2; exit 64; } ;;
+    [ -f "$notes" ] || { echo "There is no file $notes in $PWD. Usage: ./build.sh --release NOTES.md" >&2; exit 64; }
+    identity=$release_certificate
+    security find-identity -p codesigning | grep "$identity" > /dev/null || {
+      echo 'The certificate "Leafblower Release" is not in the keychain. Import it from the backup, do not make a new one.' >&2; exit 1; } ;;
   *) echo "Usage: ./build.sh [--dmg | --release NOTES.md]" >&2; exit 64 ;;
 esac
 
@@ -55,7 +63,7 @@ xcrun actool assets/Leafblower.icon --compile "$app/Contents/Resources" \
   --app-icon Leafblower --include-all-app-icons \
   --platform macosx --target-device mac --minimum-deployment-target 15.0 \
   --output-partial-info-plist build/icon-info.plist --errors --warnings > /dev/null
-codesign --force --sign "${CODESIGN_IDENTITY:--}" "$app"
+codesign --force --sign "$identity" "$app"
 echo "Built $app"
 
 if [ -n "${1:-}" ]; then

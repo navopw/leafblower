@@ -22,6 +22,14 @@ A Blood package. `blood guide list` has the language and library topics.
 - A release is `./build.sh --release NOTES.md` and a GitHub release named like its tag, `v2.0.0`, with both
   files from `build/release`. Installed apps read `releases/latest/download/appcast.xml`, so a latest release
   without it stops updates for everyone. The file has to be called `Leafblower.dmg`: the README links to it.
+- Releases are signed with the self-signed certificate `Leafblower Release` in the keychain. macOS ties Full Disk
+  Access to its SHA-1, which is in `build.sh`, and to the bundle identifier. Changing either takes the access away
+  from everyone. Its private key never goes into the repository: whoever has it can sign an app that inherits the
+  access, and nobody can revoke it. Keep a backup of it outside of this Mac.
+- An ad hoc build that touches a protected folder resets the Full Disk Access of an installed release on the same
+  Mac, because both have the same bundle identifier. `CODESIGN_IDENTITY="Leafblower Release" ./build.sh` keeps it.
+- Never sign with a requirement of your own (`codesign -r`). One that only checks the identifier lets any app take
+  over that access.
 - Updates are signed with the Sparkle key in the keychain, account `leafblower`. Its public half is in
   `assets/Info.plist`. Without the private key no installed app can be updated again, so never replace it,
   and keep a backup of it outside of this Mac.
