@@ -188,3 +188,66 @@ test "putting back never takes something else that got the name in the bin" {
         }
     }
 }
+
+test "streaming judge detects clones, hardlinks, nested repos, and reuses scratch across a batch" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        leafblower.disk.test_file(home, "clones/orig.bin", 100_000)?
+        let _ = std.sys.Process.run(std.sys.Command { program: "/bin/cp", args: ["-c", "$home/clones/orig.bin", "$home/clones/copy.bin"], ..std.sys.command("/bin/cp") })?
+        leafblower.disk.test_file(home, "links/a.bin", 50_000)?
+        let _ = std.sys.Process.run(std.sys.Command { program: "/bin/ln", args: ["$home/links/a.bin", "$home/links/b.bin"], ..std.sys.command("/bin/ln") })?
+        leafblower.disk.test_file(home, "multi/r1/.git/HEAD", 5)?
+        leafblower.disk.test_file(home, "multi/r2/.git/HEAD", 5)?
+        let t = leafblower.scan.test_scan(home, home)
+        let scratch = JudgeScratch.new()
+        let v_clones = judge_with(item(t, leafblower.scan.test_find(t, "clones")), home, Atomic.new(false), mut scratch)
+        let v_links = judge_with(item(t, leafblower.scan.test_find(t, "links")), home, Atomic.new(false), mut scratch)
+        let v_multi = judge_with(item(t, leafblower.scan.test_find(t, "multi")), home, Atomic.new(false), mut scratch)
+        assert v_clones.refused is .None && !v_clones.is_changed && v_clones.is_shared
+        assert v_links.refused is .None && !v_links.is_changed && v_links.is_shared
+        assert v_multi.refused is .None && !v_multi.is_changed && v_multi.repositories == 2
+    }
+}
+
+test "parallel streaming judge matches serial judge across nested subdirs, clones, repos, and edits" {
+    provide { std.sys.Host, leafblower.disk.Sys, std.tasks.PoolTasks } {
+        let tmp = std.test.TempDir.with_prefix("leafblower")?
+        defer std.test.TempDir.close_quiet(move tmp)
+        let home = leafblower.disk.test_root(tmp)?
+        for d in 0..12u64 {
+            leafblower.disk.test_file(home, "big/sub_$d/a.txt", 4096)?
+            leafblower.disk.test_file(home, "big/sub_$d/nested/b.txt", 4096)?
+        }
+        leafblower.disk.test_file(home, "big/sub_0/orig.bin", 65_536)?
+        let _ = std.sys.Process.run(std.sys.Command { program: "/bin/cp", args: ["-c", "$home/big/sub_0/orig.bin", "$home/big/sub_0/copy.bin"], ..std.sys.command("/bin/cp") })?
+        leafblower.disk.test_file(home, "big/sub_2/.git/HEAD", 5)?
+        leafblower.disk.test_file(home, "big/sub_7/nested/.git/HEAD", 5)?
+        leafblower.disk.test_file(home, "big/sub_11/.git/HEAD", 5)?
+        let t = leafblower.scan.test_scan(home, home)
+        let it = item(t, leafblower.scan.test_find(t, "big"))
+        let v_seq = judge(it.clone(), home, Atomic.new(false))
+        let par_item = it.clone()
+        par_item.items = PAR_INSPECT_MIN
+        let v_par = judge_par(move par_item, home, Atomic.new(false))
+        assert v_par.refused is .None && !v_par.is_changed && v_par.is_changed == v_seq.is_changed
+        assert v_par.is_shared && v_par.is_shared == v_seq.is_shared
+        assert v_par.is_incomplete == v_seq.is_incomplete
+        assert v_par.repositories == 3 && v_par.repositories == v_seq.repositories
+        // Editing a file inside a deep subdir flips `is_changed` under parallel inspection too.
+        leafblower.disk.test_file(home, "big/sub_9/nested/added.txt", 10)?
+        let v_changed = judge_with_workers(it.clone(), home, Atomic.new(false), 4)
+        assert v_changed.refused is .None && v_changed.is_changed
+        // Concurrent cancellation during parallel walk exits cleanly without hanging or leaking fds.
+        let stop = Atomic.new(false)
+        scope {
+            let cancel = fork {
+                for _k in 0..500u64 { let _ = stop.load(.Relaxed) }
+                stop.store(true, .SeqCst)
+            }
+            let _ = judge_with_workers(move it, home, stop, 4)
+            std.tasks.Task.join_ok(move cancel)
+        }
+    }
+}

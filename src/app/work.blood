@@ -10,7 +10,7 @@ pub enum Ask {
 }
 
 pub enum Tell {
-    Scanned { serial: u64, tree: Option<leafblower.tree.Tree>, failure: leafblower.scan.Failure }
+    Scanned { serial: u64, tree: Option<leafblower.tree.Tree>, insight: leafblower.tree.Insight, failure: leafblower.scan.Failure }
     Judged { serial: u64, verdicts: Vec<leafblower.trash.Verdict> }
     Moved { batch: Batch, failed: Vec<str> }
     Back { scan: u64, ids: Vec<u32>, failed: Vec<str> }
@@ -33,21 +33,18 @@ pub fn work_until_quit(
                 leafblower.scan.reset(stop, totals)
                 heed(serial, wanted, stop)
                 match leafblower.scan.run(root, home, stop, totals) {
-                    .Ok(t) => .Scanned { serial, tree: .Some(t), failure: .Cancelled }
-                    .Err(f) => .Scanned { serial, tree: .None, failure: f }
+                    .Ok(t) => {
+                        // Gather root insights off the UI thread so finishing a multi-million-item scan never hitches.
+                        let insight = t.insight_par(leafblower.tree.ROOT, .None)
+                        .Scanned { serial, tree: .Some(move t), insight: move insight, failure: .Cancelled }
+                    }
+                    .Err(f) => .Scanned { serial, tree: .None, insight: leafblower.tree.Insight { is_stale: true }, failure: f }
                 }
             }
             .Judge { serial, items } => {
                 stop.store(false, .SeqCst)
                 heed(serial, wanted, stop)
-                let verdicts: Vec<leafblower.trash.Verdict> = []
-                for it in move items {
-                    if stop.load(.Relaxed) { break }
-                    let v = leafblower.trash.judge(move it, home, stop)
-                    // Desktop and Documents can be in iCloud too, which their paths do not say.
-                    if v.refused is .None && !v.is_synced { v.is_synced = leafblower.mac.is_in_icloud(v.item.path) }
-                    verdicts.push(move v)
-                }
+                let verdicts = judge_batch(move items, home, stop)
                 // Half an answer must never look like a whole one.
                 if stop.load(.SeqCst) { continue }
                 .Judged { serial, verdicts: move verdicts }
@@ -58,6 +55,73 @@ pub fn work_until_quit(
         let _ = tells.send(move answer)
         leafblower.mac.wake(host)
     }
+}
+
+/// Checks a batch of selected items in parallel (up to 8 workers), reusing one 64 KiB scratch
+/// buffer per worker and preserving the original order. Large folders fan out their subdirectory
+/// walks across workers via `judge_par` without nested worker pools.
+priv fn judge_batch(move items: Vec<leafblower.trash.Item>, home: str, stop: std.sync.Atomic<bool>) -> Vec<leafblower.trash.Verdict> needs { leafblower.disk.Sys, leafblower.mac.Shared, std.tasks.Tasks } {
+    let n = items.len()
+    if n == 0 { return [] }
+    if n == 1 {
+        let out: Vec<leafblower.trash.Verdict> = []
+        for it in move items {
+            if stop.load(.Relaxed) { break }
+            let v = leafblower.trash.judge_par(move it, home, stop)
+            // Desktop and Documents can be in iCloud too, which their paths do not say.
+            if v.refused is .None && !v.is_synced { v.is_synced = leafblower.mac.is_in_icloud(v.item.path) }
+            out.push(move v)
+        }
+        return out
+    }
+    let width = std.tasks.Tasks.width()
+    let cap: u64 = if width < 8 { width } else { 8 }
+    let large_idx: Vec<u64> = []
+    let small_idx: Vec<u64> = []
+    for i in 0..n {
+        let is_large = (items[i].bits & leafblower.tree.DIR) != 0 && items[i].items >= leafblower.trash.PAR_INSPECT_MIN
+        if is_large { large_idx.push(i) } else { small_idx.push(i) }
+    }
+    let ordered: Vec<Option<leafblower.trash.Verdict>> = []
+    ordered.reserve(n)
+    for _i in 0..n { ordered.push(.None) }
+    if !small_idx.is_empty() {
+        let bn = small_idx.len()
+        let workers = if bn < cap { bn } else { cap }
+        let next: Atomic<u64> = Atomic.new(0)
+        let results = std.tasks.run_workers<Vec<(u64, leafblower.trash.Verdict)>>(workers) { _w =>
+            let scratch = leafblower.trash.JudgeScratch.new()
+            let local: Vec<(u64, leafblower.trash.Verdict)> = []
+            loop {
+                if stop.load(.Relaxed) { break }
+                let pos = next.fetch_add(1, .Relaxed)
+                if pos >= bn { break }
+                let idx = small_idx[pos]
+                let v = leafblower.trash.judge_with(items[idx].clone(), home, stop, mut scratch)
+                if v.refused is .None && !v.is_synced { v.is_synced = leafblower.mac.is_in_icloud(v.item.path) }
+                local.push((idx, move v))
+            }
+            move local
+        }
+        if stop.load(.SeqCst) { return [] }
+        for part in move results {
+            for pair in move part {
+                ordered[pair.0] = .Some(move pair.1)
+            }
+        }
+    }
+    for idx in large_idx {
+        if stop.load(.Relaxed) { return [] }
+        let v = leafblower.trash.judge_par(items[idx].clone(), home, stop)
+        if v.refused is .None && !v.is_synced { v.is_synced = leafblower.mac.is_in_icloud(v.item.path) }
+        ordered[idx] = .Some(move v)
+    }
+    if stop.load(.SeqCst) { return [] }
+    let out: Vec<leafblower.trash.Verdict> = Vec.with_capacity<leafblower.trash.Verdict>(n)
+    for slot in move ordered {
+        if move slot is .Some(v) { out.push(move v) }
+    }
+    out
 }
 
 /// Stops what was cancelled or replaced before it began. Whoever cancels changes `wanted` first and

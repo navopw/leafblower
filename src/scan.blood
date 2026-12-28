@@ -70,6 +70,8 @@ struct Job {
     zone: Zone
     /// How many entries to expect, to know when the folder is done without asking once more.
     entries: u32
+    /// Whether any firmlink in `/usr/share/firmlinks` can sit directly inside this folder.
+    check_firmlinks: bool
     /// Ends in a NUL. Empty for a folder that is opened by inode.
     path: Vec<u8>
 }
@@ -96,7 +98,6 @@ struct Found {
 
 struct Worker {
     found: Found = Found {}
-    kinds: leafblower.kind.Table
     chunk: std.bytes.Bytes
     path: std.bytes.Bytes = std.bytes.Bytes.new()
     stack: Vec<Job> = []
@@ -114,13 +115,15 @@ struct Worker {
 struct Sub { at: u64, dev: u32, ino: u64, entries: u32, zone: Zone, enter: bool, rebuild: leafblower.kind.Rebuild }
 
 linear struct Shared {
-    jobs: std.sync.Mutex<Vec<Job>>
+    jobs: std.sync.CachePadded<std.sync.Mutex<Vec<Job>>>
     /// Jobs waiting in `jobs`, readable without the lock.
-    waiting: std.sync.Atomic<u64>
+    waiting: std.sync.CachePadded<std.sync.Atomic<u64>>
     /// Jobs that are not finished, wherever they are.
-    open: std.sync.Atomic<u64>
-    idle: std.sync.Atomic<u64>
-    next_id: std.sync.Atomic<u64>
+    open: std.sync.CachePadded<std.sync.Atomic<u64>>
+    idle: std.sync.CachePadded<std.sync.Atomic<u64>>
+    next_id: std.sync.CachePadded<std.sync.Atomic<u64>>
+    /// Built once per scan and shared read-only across every worker.
+    kinds: leafblower.kind.Table
     /// Paths where the sealed volume leads to the other one.
     firmlinks: Vec<str>
 }
@@ -154,24 +157,36 @@ pub fn run(root: str, home: str, stop: std.sync.Atomic<bool>, totals: std.sync.M
         else if root == "$home/Library/Caches" || root == "$home/.cache" { Zone.Caches }
         else { Zone.Other }
     // The root of the startup disk has inode 2, whichever volume that is.
+    // On the sealed APFS system snapshot, path opens hit XNU's read-only namecache faster than
+    // `/.vol` VFS_VGET; only check firmlinks while inside a firmlink ancestor (~9 folders total).
     let is_sealed = root == "/" || at.ino >= leafblower.disk.SEALED
-    let job = Job { id: 0, dev: at.dev, ino: at.ino, depth: 0, live: 0, zone, entries: std.u32.MAX, path: if set.by_inode && !is_sealed { [] } else { root_z.clone() } }
+    let firmlinks: Vec<str> = if is_sealed { leafblower.disk.firmlinks() } else { [] }
+    let check_firmlinks = is_sealed && may_hold_firmlink(root, firmlinks)
+    let job = Job {
+        id: 0, dev: at.dev, ino: at.ino, depth: 0, live: 0, zone, entries: std.u32.MAX
+        check_firmlinks, path: if set.by_inode && !is_sealed { [] } else { root_z.clone() }
+    }
     let shared = Shared {
-        jobs: Mutex.new([job]), waiting: Atomic.new(1), open: Atomic.new(1), idle: Atomic.new(0), next_id: Atomic.new(1)
-        firmlinks: if is_sealed { leafblower.disk.firmlinks() } else { [] }
+        jobs: std.sync.CachePadded { value: Mutex.new([job]) }
+        waiting: std.sync.CachePadded { value: Atomic.new(1) }
+        open: std.sync.CachePadded { value: Atomic.new(1) }
+        idle: std.sync.CachePadded { value: Atomic.new(0) }
+        next_id: std.sync.CachePadded { value: Atomic.new(1) }
+        kinds: leafblower.kind.Table.new()
+        firmlinks: move firmlinks
     }
     let width = std.tasks.Tasks.width()
     let workers = if width < MAX_WORKERS { width } else { MAX_WORKERS }
     let found = std.tasks.run_workers<Found>(workers) { _i => work(shared, set, stop, totals) }
-    let Shared { jobs, waiting: _, open: _, idle: _, next_id, firmlinks: _ } = move shared
-    let _ = Mutex.into_inner(move jobs)
+    let Shared { jobs, waiting: _, open: _, idle: _, next_id, kinds: _, firmlinks: _ } = move shared
+    let _ = Mutex.into_inner(move jobs.value)
     if stop.load(.Relaxed) { return .Err(.Cancelled) }
 
     let names = std.bytes.Bytes.from_vec(std.bytes.of_str(name))
     let top = leafblower.tree.Node {
         ino: at.ino, mtime_ns: at.mtime_ns, name_len: name.len().to_u16(), bits: leafblower.tree.DIR
     }
-    .Ok(assemble(root, at.dev, top, move names, Atomic.into_inner(move next_id), move found))
+    .Ok(assemble(root, at.dev, top, move names, Atomic.into_inner(move next_id.value), move found))
 }
 
 /// The last part of a path; `/` for the root.
@@ -190,7 +205,7 @@ fn terminated(path: str) -> Vec<u8> {
     z
 }
 
-fn put_inode_path(mut out: std.bytes.Bytes, dev: u32, ino: u64) {
+pub fn put_inode_path(mut out: std.bytes.Bytes, dev: u32, ino: u64) {
     out.clear()
     out.push_str("/.vol/")
     out.push_u64(dev.to_u64())
@@ -199,7 +214,7 @@ fn put_inode_path(mut out: std.bytes.Bytes, dev: u32, ino: u64) {
     out.push_byte(0)
 }
 
-priv fn opens_by_inode(dev: u32, ino: u64) -> bool needs { leafblower.disk.Sys } {
+pub fn opens_by_inode(dev: u32, ino: u64) -> bool needs { leafblower.disk.Sys } {
     let path = std.bytes.Bytes.new()
     put_inode_path(mut path, dev, ino)
     match try leafblower.disk.open_dir(path) {
@@ -209,7 +224,17 @@ priv fn opens_by_inode(dev: u32, ino: u64) -> bool needs { leafblower.disk.Sys }
 }
 
 priv fn work(shared: Shared, set: Setup, stop: std.sync.Atomic<bool>, totals: std.sync.Mutex<Totals>) -> Found needs { leafblower.disk.Sys, std.tasks.Tasks } {
-    let w = Worker { kinds: leafblower.kind.Table.new(), chunk: std.bytes.Bytes.zeroed(leafblower.disk.CHUNK) }
+    let w = Worker {
+        found: Found {
+            nodes: Vec.with_capacity<leafblower.tree.Node>(2048)
+            names: std.bytes.Bytes.with_capacity(32768)
+            runs: Vec.with_capacity<Run>(256)
+        }
+        chunk: std.bytes.Bytes.zeroed(leafblower.disk.CHUNK)
+        path: std.bytes.Bytes.with_capacity(64)
+        stack: Vec.with_capacity<Job>(128)
+        folders: Vec.with_capacity<Sub>(64)
+    }
     let is_idle = false
     loop {
         if stop.load(.Relaxed) { break }
@@ -217,19 +242,22 @@ priv fn work(shared: Shared, set: Setup, stop: std.sync.Atomic<bool>, totals: st
         if next is .None { next = take(shared, mut w.stack) }
         match move next {
             .Some(job) => {
-                if is_idle { is_idle = false; let _ = shared.idle.fetch_sub(1, .Relaxed) }
-                visit(mut w, shared, set, stop, totals, move job)
+                if is_idle { is_idle = false; let _ = shared.idle.value.fetch_sub(1, .Relaxed) }
+                let entered = visit(mut w, shared, set, stop, totals, move job)
+                // Add net children before sharing so `open` never drops to 0 prematurely;
+                // when `entered == 1` the net delta is 0 (no atomic RMW needed).
+                if entered > 1 { let _ = shared.open.value.fetch_add(entered - 1, .AcqRel) }
                 share(mut w.stack, shared)
                 let now = std.perf.now_ns()
                 if now - w.flushed_ns > FLUSH_NS {
                     flush(mut w, totals)
                     w.flushed_ns = now
                 }
-                let _ = shared.open.fetch_sub(1, .AcqRel)
+                if entered == 0 { let _ = shared.open.value.fetch_sub(1, .AcqRel) }
             }
             .None => {
-                if shared.open.load(.Acquire) == 0 { break }
-                if !is_idle { is_idle = true; let _ = shared.idle.fetch_add(1, .Relaxed) }
+                if shared.open.value.load(.Acquire) == 0 { break }
+                if !is_idle { is_idle = true; let _ = shared.idle.value.fetch_add(1, .Relaxed) }
                 try { std.tasks.sleep(std.time.nanos(IDLE_NS))? } catch { std.tasks.Cancelled { .. } => break }
             }
         }
@@ -240,28 +268,28 @@ priv fn work(shared: Shared, set: Setup, stop: std.sync.Atomic<bool>, totals: st
 
 /// Takes a job from the others, and a few more to go with it.
 priv fn take(shared: Shared, mut stack: Vec<Job>) -> Option<Job> {
-    if shared.waiting.load(.Relaxed) == 0 { return .None }
-    shared.jobs.with { mut jobs =>
+    if shared.waiting.value.load(.Relaxed) == 0 { return .None }
+    shared.jobs.value.with { mut jobs =>
         let n = jobs.len()
         let more = if n > 16 { n / 8 } else { 0 }
         for _i in 0..more {
             if (try jobs.pop()).ok() is .Some(j) { stack.push(move j) }
         }
         let one = (try jobs.pop()).ok()
-        shared.waiting.store(jobs.len(), .Relaxed)
+        shared.waiting.value.store(jobs.len(), .Relaxed)
         one
     }
 }
 
 /// Hands jobs out when somebody has none.
 priv fn share(mut stack: Vec<Job>, shared: Shared) {
-    let idle = shared.idle.load(.Relaxed)
-    if idle == 0 || stack.len() < 2 || shared.waiting.load(.Relaxed) >= idle { return }
-    shared.jobs.with { mut jobs =>
+    let idle = shared.idle.value.load(.Relaxed)
+    if idle == 0 || stack.len() < 2 || shared.waiting.value.load(.Relaxed) >= idle { return }
+    shared.jobs.value.with { mut jobs =>
         for _i in 0..stack.len() / 2 {
             if (try stack.pop()).ok() is .Some(j) { jobs.push(move j) }
         }
-        shared.waiting.store(jobs.len(), .Relaxed)
+        shared.waiting.value.store(jobs.len(), .Relaxed)
     }
 }
 
@@ -285,7 +313,7 @@ priv fn flush(mut w: Worker, totals: std.sync.Mutex<Totals>) {
     w.items = 0
 }
 
-priv fn visit(mut w: Worker, shared: Shared, set: Setup, stop: std.sync.Atomic<bool>, totals: std.sync.Mutex<Totals>, move job: Job) needs { leafblower.disk.Sys } {
+priv fn visit(mut w: Worker, shared: Shared, set: Setup, stop: std.sync.Atomic<bool>, totals: std.sync.Mutex<Totals>, move job: Job) -> u64 needs { leafblower.disk.Sys } {
     if job.path.is_empty() {
         put_inode_path(mut w.path, job.dev, job.ino)
     } else {
@@ -296,7 +324,7 @@ priv fn visit(mut w: Worker, shared: Shared, set: Setup, stop: std.sync.Atomic<b
         .Ok(fd) => fd
         .Err(_) => {
             w.found.notes.push(Note { id: job.id, bits: leafblower.tree.UNREADABLE | leafblower.tree.INCOMPLETE })
-            return
+            return 0
         }
     }
     let start = w.found.nodes.len()
@@ -325,7 +353,7 @@ priv fn visit(mut w: Worker, shared: Shared, set: Setup, stop: std.sync.Atomic<b
             at = next
             let .Some(e) = entry else { is_partial = true; continue }
             let name = raw[e.name_at..e.name_at + e.name_len]
-            if e.file_type is .Dir && e.ino >= leafblower.disk.SEALED && !job.path.is_empty() { follow_firmlink(mut e, name, job, shared) }
+            if job.check_firmlinks && e.file_type is .Dir && e.ino >= leafblower.disk.SEALED { follow_firmlink(mut e, name, job, shared) }
             let node = leafblower.tree.Node {
                 ino: e.ino, mtime_ns: e.mtime_ns, parent: job.id
                 name_at: w.found.names.len().to_u32(), name_len: e.name_len.to_u16(), bits: entry_bits(e)
@@ -343,7 +371,7 @@ priv fn visit(mut w: Worker, shared: Shared, set: Setup, stop: std.sync.Atomic<b
                 let mark = leafblower.kind.marker(name)
                 markers |= mark
                 if mark == leafblower.kind.MAY_BE_CACHE && !e.is_dataless { tag = e.ino }
-                let k = if e.file_type is .File { w.kinds.of(name) } else { leafblower.kind.Kind.Other }
+                let k = if e.file_type is .File { shared.kinds.of(name) } else { leafblower.kind.Kind.Other }
                 node.bits |= leafblower.tree.kind_bits(k)
                 let is_clone = e.clone_id != 0 && e.clone_id != e.ino
                 if (is_clone || e.links > 1) && e.allocated > 0 {
@@ -370,13 +398,13 @@ priv fn visit(mut w: Worker, shared: Shared, set: Setup, stop: std.sync.Atomic<b
     }
 
     let count = w.found.nodes.len() - start
-    let first = shared.next_id.fetch_add(count, .Relaxed)
+    let first: u64 = if count > 0 { shared.next_id.value.fetch_add(count, .Relaxed) } else { 0 }
     if count > 0 { w.found.runs.push(Run { folder: job.id, first: first.to_u32(), count: count.to_u32() }) }
     w.items += count
     add_live(mut w, job.live, bytes, biggest)
 
     let n = w.folders.len()
-    if n == 0 { return }
+    if n == 0 { return 0 }
     let live: Option<u32> = if job.depth < LIVE_DEPTH { open_live(w, totals, job.live) } else { .None }
     let entered: u64 = 0
     for i in 0..n {
@@ -385,16 +413,31 @@ priv fn visit(mut w: Worker, shared: Shared, set: Setup, stop: std.sync.Atomic<b
         if rebuilds { w.found.nodes[s.at].bits |= leafblower.tree.REBUILDABLE }
         if !s.enter { continue }
         entered += 1
-        // Past a firmlink, inodes work again.
+        // Past a firmlink onto the data volume, inodes work faster; on the sealed snapshot,
+        // keep path opens for XNU's read-only namecache while disabling firmlink checks below
+        // non-firmlink prefixes.
         let by_path = !job.path.is_empty() && !(set.by_inode && s.ino < leafblower.disk.SEALED)
         let path: Vec<u8> = if by_path { join(job.path, name_of(w.found, s.at)) } else { [] }
+        let sub_firmlinks = job.check_firmlinks && !path.is_empty()
+            && may_hold_firmlink(path.view_of()[..path.len() - 1], shared.firmlinks)
         w.stack.push(Job {
             id: (first + s.at - start).to_u32(), dev: s.dev, ino: s.ino, depth: job.depth + 1
             live: if live is .Some(l) { l + i.to_u32() } else { job.live }
-            zone: s.zone, entries: s.entries, path: move path
+            zone: s.zone, entries: s.entries, check_firmlinks: sub_firmlinks, path: move path
         })
     }
-    let _ = shared.open.fetch_add(entered, .AcqRel)
+    entered
+}
+
+/// Whether any firmlink in `firmlinks` (or `/` special mounts) lies inside `dir` (no trailing NUL).
+priv fn may_hold_firmlink(dir: [u8], firmlinks: Vec<str>) -> bool {
+    if dir.len() == 1 && dir[0] == '/' { return true }
+    if firmlinks.is_empty() { return false }
+    for link in firmlinks {
+        let lb: [u8] = link
+        if dir.len() < lb.len() && lb[..dir.len()].eq(dir) && lb[dir.len()] == '/' { return true }
+    }
+    false
 }
 
 /// Gives a stub on the sealed volume the identity of the folder it leads to.
@@ -430,7 +473,12 @@ priv fn has_cache_tag(mut path: std.bytes.Bytes, job: Job, ino: u64) -> bool nee
 priv fn add_live(mut w: Worker, live: u32, bytes: u64, biggest: u64) {
     if bytes == 0 { return }
     let k = live.to_u64()
-    while w.bytes.len() <= k { w.bytes.push(0); w.biggest.push(0) }
+    if k >= w.bytes.len() {
+        let need = k + 1 - w.bytes.len()
+        w.bytes.reserve(need)
+        w.biggest.reserve(need)
+        for _i in 0..need { w.bytes.push(0); w.biggest.push(0) }
+    }
     if w.bytes[k] == 0 { w.touched.push(live) }
     w.bytes[k] += bytes
     if biggest > w.biggest[k] { w.biggest[k] = biggest }
@@ -499,22 +547,24 @@ fn assemble(root: str, dev: u32, top: leafblower.tree.Node, move names: std.byte
     names.reserve(all_names - names.len())
     let copies: Vec<Copied> = Vec.with_capacity<Copied>(all_copies)
     for w in 0..found.len() {
-        // Taken out, so each worker's arrays are freed as soon as they are copied.
-        let f = Found { nodes: std.mem.take(mut found[w].nodes), names: std.mem.take(mut found[w].names), copies: std.mem.take(mut found[w].copies), runs: found[w].runs.clone() }
+        // Taken out, so each worker's arrays are freed as soon as they are copied, while `runs` is borrowed.
+        let w_nodes = std.mem.take(mut found[w].nodes)
+        let w_names = std.mem.take(mut found[w].names)
+        let w_copies = std.mem.take(mut found[w].copies)
         let shift = names.len().to_u32()
-        names.push_bytes(f.names)
+        names.push_bytes(w_names)
         let from: u64 = 0
         let c: u64 = 0
-        for r in f.runs {
+        for r in found[w].runs {
             let first = r.first.to_u64()
             let n = r.count.to_u64()
             for i in 0..n {
-                let node = f.nodes[from + i]
+                let node = w_nodes[from + i]
                 node.name_at += shift
                 nodes[first + i] = node
             }
-            while c < f.copies.len() && f.copies[c].id.to_u64() < from + n {
-                copies.push(Copied { source: f.copies[c].source, id: (first + f.copies[c].id.to_u64() - from).to_u32() })
+            while c < w_copies.len() && w_copies[c].id.to_u64() < from + n {
+                copies.push(Copied { source: w_copies[c].source, id: (first + w_copies[c].id.to_u64() - from).to_u32() })
                 c += 1
             }
             from += n
@@ -561,15 +611,33 @@ priv fn count_once(mut nodes: Vec<leafblower.tree.Node>, copies: Vec<Copied>) {
             nodes[a].size = 0
         }
     }
+    // Only clones whose original source inode was not itself in `copies` need the second pass.
+    let unresolved: u64 = 0
+    for s in 0..slots {
+        if sources[s] != 0 && nodes[kept[s].to_u64()].ino != sources[s] { unresolved += 1 }
+    }
+    if unresolved == 0 { return }
+    let c_slots: u64 = 16
+    while c_slots < unresolved * 2 { c_slots *= 2 }
+    let c_sources: Vec<u64> = Vec.filled<u64>(c_slots, 0)
+    let c_kept: Vec<u32> = Vec.filled<u32>(c_slots, 0)
+    for s in 0..slots {
+        let src = sources[s]
+        if src == 0 || nodes[kept[s].to_u64()].ino == src { continue }
+        let at = mix(src) & (c_slots - 1)
+        while c_sources[at] != 0 { at = (at + 1) & (c_slots - 1) }
+        c_sources[at] = src
+        c_kept[at] = kept[s]
+    }
     for i in 1..nodes.len() {
         let n = nodes[i]
         if n.size == 0 || (n.bits & (leafblower.tree.DIR | leafblower.tree.SHARED)) != 0 { continue }
-        let at = mix(n.ino) & (slots - 1)
-        while sources[at] != 0 && sources[at] != n.ino { at = (at + 1) & (slots - 1) }
-        if sources[at] == 0 { continue }
+        let at = mix(n.ino) & (c_slots - 1)
+        while c_sources[at] != 0 && c_sources[at] != n.ino { at = (at + 1) & (c_slots - 1) }
+        if c_sources[at] == 0 { continue }
         // A source looks like any other file until its clones turn up.
         nodes[i].bits |= leafblower.tree.SHARED
-        nodes[kept[at].to_u64()].size = 0
+        nodes[c_kept[at].to_u64()].size = 0
     }
 }
 

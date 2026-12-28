@@ -56,6 +56,8 @@ pub struct Tree {
     pub dev: u32 = 0
     pub nodes: Vec<Node> = []
     pub names: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Count of nodes currently marked `REMOVED`; 0 enables fast linear whole-tree scans.
+    pub removed: u32 = 0
 }
 
 pub fn Tree.len(t: Tree) -> u64 { t.nodes.len() }
@@ -133,14 +135,22 @@ pub fn Tree.is_inside(t: Tree, id: u32, folder: u32) -> bool {
 
 /// Children that are still there, biggest first; only those of at least `least` bytes.
 pub fn Tree.children_by_size(t: Tree, folder: u32, least: u64) -> Vec<u32> {
+    t.children_by_size_and_hidden(folder, least).0
+}
+
+/// Like `children_by_size`, also returning how many non-empty non-removed children fell below
+/// `least` in the same pass.
+pub fn Tree.children_by_size_and_hidden(t: Tree, folder: u32, least: u64) -> (Vec<u32>, u32) {
     let n = t.node(folder)
     let out: Vec<u32> = []
+    let hidden: u32 = 0
     for id in n.first..n.first + n.count {
         let c = t.nodes[id.to_u64()]
-        if c.size >= least && (c.bits & REMOVED) == 0 { out.push(id) }
+        if (c.bits & REMOVED) != 0 { continue }
+        if c.size >= least { out.push(id) } else if c.size > 0 { hidden += 1 }
     }
     sort_by_size(t, mut out)
-    out
+    (out, hidden)
 }
 
 pub fn sort_by_size(t: Tree, mut ids: Vec<u32>) {
@@ -151,20 +161,35 @@ pub fn sort_by_size(t: Tree, mut ids: Vec<u32>) {
 }
 
 /// Fills in what is known only once every entry is there: sizes, counts and kinds of folders.
+/// Children are contiguous and follow their parent, so a reverse pass over directories sums
+/// each folder sequentially in registers with zero extra allocation.
 pub fn Tree.finish(mut t: Tree) {
-    let biggest: Vec<u64> = Vec.filled<u64>(t.nodes.len(), 0)
+    let kind_mask: u16 = ~((1 << KIND_SHIFT) - 1)
+    let flag_mask: u16 = (1 << KIND_SHIFT) - 1
     let i = t.nodes.len()
-    while i > 1 {
+    while i > 0 {
         i -= 1
-        let n = t.nodes[i]
-        let p = n.parent.to_u64()
-        t.nodes[p].size += n.size
-        t.nodes[p].items += n.items + 1
-        t.nodes[p].bits |= n.bits & INCOMPLETE
-        if n.size > biggest[p] {
-            biggest[p] = n.size
-            t.nodes[p].bits = (t.nodes[p].bits & ((1 << KIND_SHIFT) - 1)) | (n.bits & ~((1 << KIND_SHIFT) - 1))
+        let p = t.nodes[i]
+        if p.count == 0 { continue }
+        let sum_size = p.size
+        let sum_items = p.items
+        let incomplete: u16 = p.bits & INCOMPLETE
+        let best_size: u64 = 0
+        let best_kind: u16 = p.bits & kind_mask
+        let end = p.first.to_u64() + p.count.to_u64()
+        for c in p.first.to_u64()..end {
+            let n = t.nodes[c]
+            sum_size += n.size
+            sum_items += n.items + 1
+            incomplete |= n.bits & INCOMPLETE
+            if n.size > best_size {
+                best_size = n.size
+                best_kind = n.bits & kind_mask
+            }
         }
+        t.nodes[i].size = sum_size
+        t.nodes[i].items = sum_items
+        t.nodes[i].bits = (p.bits & flag_mask) | incomplete | best_kind
     }
 }
 
@@ -172,12 +197,14 @@ pub fn Tree.finish(mut t: Tree) {
 pub fn Tree.remove(mut t: Tree, id: u32) {
     if id == ROOT || t.node(id).has(REMOVED) { return }
     t.nodes[id.to_u64()].bits |= REMOVED
+    t.removed += 1
     t.shift(id, false)
 }
 
 pub fn Tree.restore(mut t: Tree, id: u32) {
     if !t.node(id).has(REMOVED) { return }
     t.nodes[id.to_u64()].bits &= ~REMOVED
+    if t.removed > 0 { t.removed -= 1 }
     t.shift(id, true)
 }
 
@@ -223,37 +250,44 @@ pub struct Insight {
 }
 
 pub const LARGEST: u64 = 200
+/// Minimum node count before fanning out `insight_par` / `search_par` across worker threads.
+pub const PAR_MIN: u64 = 65_536
+const PAR_MAX_WORKERS: u64 = 8
 
 /// With `only`, the largest files are those of that kind.
 pub fn Tree.insight(t: Tree, folder: u32, only: Option<leafblower.kind.Kind> = .None) -> Insight {
     let out = Insight { folder }
-    // Files at or above `floor` may be among the largest; it rises as better ones turn up.
+    // Files above `(floor, floor_id)` in `(size DESC, id ASC)` may be among the largest.
     let floor: u64 = 1
+    let floor_id: u32 = std.u32.MAX
     let wanted = if only is .Some(k) { k.index() } else { std.u64.MAX }
     if t.is_empty() { return out }
-    let stack: Vec<u32> = [folder]
-    while (try stack.pop()).ok() is .Some(at) {
+    // Carries whether an ancestor inside `folder` is already rebuildable, avoiding O(depth) parent walks.
+    let stack: Vec<(u32, bool)> = [(folder, false)]
+    while (try stack.pop()).ok() is .Some((at, under_rebuild)) {
         let dir = t.nodes[at.to_u64()]
         for id in dir.first..dir.first + dir.count {
             let n = t.nodes[id.to_u64()]
             if (n.bits & REMOVED) != 0 { continue }
-            if (n.bits & REBUILDABLE) != 0 && n.size > 0 && at_top(t, id, folder) {
+            let is_reb = (n.bits & REBUILDABLE) != 0
+            if is_reb && !under_rebuild && n.size > 0 {
                 out.rebuildable.push(id)
                 out.rebuildable_bytes += n.size
             }
             if n.is_dir() {
-                if n.count > 0 { stack.push(id) }
+                if n.count > 0 { stack.push((id, under_rebuild || is_reb)) }
                 continue
             }
             let k = (n.bits >> KIND_SHIFT).to_u64()
             out.bytes[k] += n.size
             out.files[k] += 1
-            if n.size >= floor && (wanted == std.u64.MAX || wanted == k) {
+            if (n.size > floor || (n.size == floor && id < floor_id)) && (wanted == std.u64.MAX || wanted == k) {
                 out.largest.push(id)
                 if out.largest.len() >= LARGEST * 8 {
                     sort_by_size(t, mut out.largest)
                     out.largest.truncate(LARGEST)
-                    floor = t.node(out.largest[LARGEST - 1]).size + 1
+                    floor_id = out.largest[LARGEST - 1]
+                    floor = t.node(floor_id).size
                 }
             }
         }
@@ -264,12 +298,67 @@ pub fn Tree.insight(t: Tree, folder: u32, only: Option<leafblower.kind.Kind> = .
     out
 }
 
-/// Whether no folder between `folder` and `id` is rebuildable itself.
-priv fn at_top(t: Tree, id: u32, folder: u32) -> bool {
-    let at = t.node(id).parent
-    while at > folder {
-        let n = t.node(at)
-        if n.has(REBUILDABLE) { return false }
+/// Parallel twin of `Tree.insight` for multi-million-node root trees.
+pub fn Tree.insight_par(t: Tree, folder: u32, only: Option<leafblower.kind.Kind> = .None) -> Insight needs { std.tasks.Tasks } {
+    if folder != ROOT || t.removed > 0 || t.nodes.len() < PAR_MIN {
+        return t.insight(folder, only)
+    }
+    let width = std.tasks.Tasks.width()
+    let workers = if width < PAR_MAX_WORKERS { width } else { PAR_MAX_WORKERS }
+    if workers <= 1 { return t.insight(folder, only) }
+    let wanted = if only is .Some(k) { k.index() } else { std.u64.MAX }
+    let total = t.nodes.len() - 1
+    let parts = std.tasks.run_workers<Insight>(workers) { w =>
+        let lo = 1 + (total * w) / workers
+        let hi = 1 + (total * (w + 1)) / workers
+        let part = Insight { folder: ROOT }
+        let floor: u64 = 0
+        for i in lo..hi {
+            let n = t.nodes[i]
+            let id = i.to_u32()
+            if (n.bits & REBUILDABLE) != 0 && n.size > 0 && at_top_root(t, id) {
+                part.rebuildable.push(id)
+                part.rebuildable_bytes += n.size
+            }
+            if n.is_dir() { continue }
+            let k = (n.bits >> KIND_SHIFT).to_u64()
+            part.bytes[k] += n.size
+            part.files[k] += 1
+            if n.size > floor && (wanted == std.u64.MAX || wanted == k) {
+                part.largest.push(id)
+                if part.largest.len() >= LARGEST * 8 {
+                    sort_by_size(t, mut part.largest)
+                    part.largest.truncate(LARGEST)
+                    floor = t.node(part.largest[LARGEST - 1]).size
+                }
+            }
+        }
+        sort_by_size(t, mut part.largest)
+        part.largest.truncate(LARGEST)
+        part
+    }
+    let out = Insight { folder: ROOT }
+    for p in move parts {
+        for k in 0..7u64 {
+            out.bytes[k] += p.bytes[k]
+            out.files[k] += p.files[k]
+        }
+        out.rebuildable_bytes += p.rebuildable_bytes
+        for id in p.largest { out.largest.push(id) }
+        for id in p.rebuildable { out.rebuildable.push(id) }
+    }
+    sort_by_size(t, mut out.largest)
+    out.largest.truncate(LARGEST)
+    sort_by_size(t, mut out.rebuildable)
+    out
+}
+
+/// Whether no folder strictly between ROOT and `id` is rebuildable itself.
+priv fn at_top_root(t: Tree, id: u32) -> bool {
+    let at = t.nodes[id.to_u64()].parent
+    while at != ROOT {
+        let n = t.nodes[at.to_u64()]
+        if (n.bits & REBUILDABLE) != 0 { return false }
         at = n.parent
     }
     true
@@ -286,6 +375,11 @@ pub fn search(t: Tree, folder: u32, query: str, most: u64) -> Found {
     if want.is_empty() || t.is_empty() { return out }
     let names = t.names.view_of()
     let floor: u64 = 0
+    let floor_id: u32 = std.u32.MAX
+    if folder == ROOT && t.removed == 0 {
+        // Sequential scan over `nodes` and `names` avoids random DFS jumps across a multi-million-node tree.
+        return search_range(t, names, 1, t.nodes.len(), want, most)
+    }
     let stack: Vec<u32> = [folder]
     while (try stack.pop()).ok() is .Some(at) {
         let dir = t.nodes[at.to_u64()]
@@ -295,12 +389,13 @@ pub fn search(t: Tree, folder: u32, query: str, most: u64) -> Found {
             if n.count > 0 { stack.push(id) }
             if !contains(names, n.name_at.to_u64(), n.name_len.to_u64(), want) { continue }
             out.total += 1
-            if n.size < floor { continue }
+            if n.size < floor || (n.size == floor && id >= floor_id) { continue }
             out.ids.push(id)
             if out.ids.len() >= most * 8 {
                 sort_by_size(t, mut out.ids)
                 out.ids.truncate(most)
-                floor = t.node(out.ids[most - 1]).size
+                floor_id = out.ids[most - 1]
+                floor = t.node(floor_id).size
             }
         }
     }
@@ -309,17 +404,112 @@ pub fn search(t: Tree, folder: u32, query: str, most: u64) -> Found {
     out
 }
 
+/// Parallel twin of `search` across up to 8 CPU cores for large root trees.
+pub fn search_par(t: Tree, folder: u32, query: str, most: u64) -> Found needs { std.tasks.Tasks } {
+    if folder != ROOT || t.removed > 0 || t.nodes.len() < PAR_MIN {
+        return search(t, folder, query, most)
+    }
+    let want: Vec<u8> = []
+    for c in std.bytes.of_str(query.trim()) { want.push(lower(c)) }
+    if want.is_empty() || t.is_empty() { return Found {} }
+    let width = std.tasks.Tasks.width()
+    let workers = if width < PAR_MAX_WORKERS { width } else { PAR_MAX_WORKERS }
+    if workers <= 1 { return search_range(t, t.names.view_of(), 1, t.nodes.len(), want, most) }
+    let total = t.nodes.len() - 1
+    let parts = std.tasks.run_workers<Found>(workers) { w =>
+        let lo = 1 + (total * w) / workers
+        let hi = 1 + (total * (w + 1)) / workers
+        search_range(t, t.names.view_of(), lo, hi, want, most)
+    }
+    let out = Found {}
+    for p in move parts {
+        out.total += p.total
+        for id in p.ids { out.ids.push(id) }
+    }
+    sort_by_size(t, mut out.ids)
+    out.ids.truncate(most)
+    out
+}
+
+priv fn search_range(t: Tree, names: [u8], lo: u64, hi: u64, want: [u8], most: u64) -> Found {
+    let out = Found {}
+    let floor: u64 = 0
+    let floor_id: u32 = std.u32.MAX
+    let first = want[0]
+    let first_lo = std.simd.u8x16.splat(first)
+    let first_hi = std.simd.u8x16.splat(if first >= 'a' && first <= 'z' { first ^ 0x20 } else { first })
+    for i in lo..hi {
+        let n = t.nodes[i]
+        if !contains_simd(names, n.name_at.to_u64(), n.name_len.to_u64(), want, first_lo, first_hi) { continue }
+        out.total += 1
+        let id = i.to_u32()
+        if n.size < floor || (n.size == floor && id >= floor_id) { continue }
+        out.ids.push(id)
+        if out.ids.len() >= most * 8 {
+            sort_by_size(t, mut out.ids)
+            out.ids.truncate(most)
+            floor_id = out.ids[most - 1]
+            floor = t.node(floor_id).size
+        }
+    }
+    sort_by_size(t, mut out.ids)
+    out.ids.truncate(most)
+    out
+}
+
+/// Narrows an already-complete sorted match list (`ids`) by a stricter `query` in O(ids.len()).
+pub fn search_subset(t: Tree, ids: [u32], query: str) -> Found {
+    let out = Found {}
+    let want: Vec<u8> = []
+    for c in std.bytes.of_str(query.trim()) { want.push(lower(c)) }
+    if want.is_empty() || t.is_empty() { return out }
+    let names = t.names.view_of()
+    for id in ids {
+        let n = t.nodes[id.to_u64()]
+        if (n.bits & REMOVED) != 0 { continue }
+        if !contains(names, n.name_at.to_u64(), n.name_len.to_u64(), want) { continue }
+        out.total += 1
+        out.ids.push(id)
+    }
+    out
+}
+
 @inline
 priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c | 0x20 } else { c } }
 
 priv fn contains(names: [u8], from: u64, len: u64, want: [u8]) -> bool {
-    if len < want.len() { return false }
     let first = want[0]
-    for i in from..from + len - want.len() + 1 {
-        if lower(names[i]) != first { continue }
-        let k: u64 = 1
-        while k < want.len() && lower(names[i + k]) == want[k] { k += 1 }
-        if k == want.len() { return true }
+    let first_lo = std.simd.u8x16.splat(first)
+    let first_hi = std.simd.u8x16.splat(if first >= 'a' && first <= 'z' { first ^ 0x20 } else { first })
+    contains_simd(names, from, len, want, first_lo, first_hi)
+}
+
+@inline
+priv fn contains_simd(names: [u8], from: u64, len: u64, want: [u8], first_lo: simd<u8, 16>, first_hi: simd<u8, 16>) -> bool {
+    let wlen = want.len()
+    if len < wlen { return false }
+    let limit = from + len - wlen + 1
+    let i = from
+    while i + 16 <= limit {
+        let chunk = std.simd.u8x16.load_slice(names, i)
+        let mask = std.simd.boolx16.bitmask((chunk == first_lo) | (chunk == first_hi))
+        while mask != 0u32 {
+            let pos = i + mask.trailing_zeros().to_u64()
+            let k: u64 = 1
+            while k < wlen && lower(names[pos + k]) == want[k] { k += 1 }
+            if k == wlen { return true }
+            mask &= mask - 1u32
+        }
+        i += 16
+    }
+    let first = want[0]
+    while i < limit {
+        if lower(names[i]) == first {
+            let k: u64 = 1
+            while k < wlen && lower(names[i + k]) == want[k] { k += 1 }
+            if k == wlen { return true }
+        }
+        i += 1
     }
     false
 }

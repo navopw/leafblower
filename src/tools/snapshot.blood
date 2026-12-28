@@ -44,7 +44,7 @@ fn Shot.tab(mut s: Shot, times: u64) {
 }
 
 /// Opens the question about what is selected.
-fn Shot.ask(mut s: Shot, home: str) needs { leafblower.disk.Sys, std.tasks.Tasks } {
+fn Shot.ask(mut s: Shot, home: str) needs { leafblower.disk.Sys } {
     s.app.update(.Do(.Trash))
     let verdicts: Vec<leafblower.trash.Verdict> = []
     for id in s.app.targets() { verdicts.push(leafblower.trash.judge(leafblower.trash.item(s.app.tree, id), home, Atomic.new(false))) }

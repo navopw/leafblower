@@ -219,11 +219,75 @@ pub struct Verdict {
     pub size: u64 = 0
 }
 
-/// Checks an item and gathers warnings, by scanning it again. Changes nothing. Once `stop` is set
-/// the verdict is worth nothing.
-pub fn judge(move it: Item, home: str, stop: std.sync.Atomic<bool>) -> Verdict needs { leafblower.disk.Sys, std.tasks.Tasks } {
+/// Scratch buffers reused across `judge_with` calls so checking hundreds of folders allocates once.
+pub struct JudgeScratch {
+    pub chunk: std.bytes.Bytes
+    pub path: std.bytes.Bytes
+    pub probed_dev: u32 = 0
+    pub probed_ok: bool = false
+    pub has_probed: bool = false
+}
+
+const JUDGE_CHUNK: u64 = 65536
+/// Minimum scanned item count before streaming folder inspection fans out across worker threads.
+pub const PAR_INSPECT_MIN: u32 = 4096
+const PAR_INSPECT_WORKERS: u64 = 8
+const PAR_IDLE_NS: u64 = 50_000
+
+pub fn JudgeScratch.new() -> JudgeScratch {
+    JudgeScratch { chunk: std.bytes.Bytes.zeroed(JUDGE_CHUNK), path: std.bytes.Bytes.with_capacity(256) }
+}
+
+/// Checks an item and gathers warnings, by streaming its contents without building a `Tree`.
+/// Changes nothing. Once `stop` is set the verdict is worth nothing.
+pub fn judge(move it: Item, home: str, stop: std.sync.Atomic<bool>) -> Verdict needs { leafblower.disk.Sys } {
+    let scratch = JudgeScratch.new()
+    judge_with(move it, home, stop, mut scratch)
+}
+
+/// Like `judge`, fanning out large folder inspections across worker threads while still streaming
+/// without allocating a `Tree`.
+pub fn judge_par(move it: Item, home: str, stop: std.sync.Atomic<bool>) -> Verdict needs { leafblower.disk.Sys, std.tasks.Tasks } {
+    let width = std.tasks.Tasks.width()
+    if it.items < PAR_INSPECT_MIN || (it.bits & leafblower.tree.DIR) == 0 || width <= 1 {
+        return judge(move it, home, stop)
+    }
+    let workers = if width < PAR_INSPECT_WORKERS { width } else { PAR_INSPECT_WORKERS }
+    judge_with_workers(move it, home, stop, workers)
+}
+
+/// Like `judge`, reusing `scratch` buffers across items in a batch.
+pub fn judge_with(move it: Item, home: str, stop: std.sync.Atomic<bool>, mut scratch: JudgeScratch) -> Verdict needs { leafblower.disk.Sys } {
+    let (v, walk) = judge_start(move it, home)
+    if !walk { return v }
+    let .Ok(at) = try leafblower.disk.stat(v.item.path) else { v.is_incomplete = true; return v }
+    let root_z = zero_ended(v.item.path)
+    let root_fd = match try leafblower.disk.open_dir(root_z) {
+        .Ok(fd) => fd
+        .Err(_) => { v.is_incomplete = true; return v }
+    }
+    apply_inspect(mut v, inspect_dir(root_fd, at.dev, at.ino, at.mtime_ns, move root_z, stop, mut scratch))
+    v
+}
+
+/// Runs `judge` with `workers` parallel threads inspecting subdirectories of a single folder.
+priv fn judge_with_workers(move it: Item, home: str, stop: std.sync.Atomic<bool>, workers: u64) -> Verdict needs { leafblower.disk.Sys, std.tasks.Tasks } {
+    let (v, walk) = judge_start(move it, home)
+    if !walk { return v }
+    let .Ok(at) = try leafblower.disk.stat(v.item.path) else { v.is_incomplete = true; return v }
+    let root_z = zero_ended(v.item.path)
+    let root_fd = match try leafblower.disk.open_dir(root_z) {
+        .Ok(fd) => fd
+        .Err(_) => { v.is_incomplete = true; return v }
+    }
+    apply_inspect(mut v, inspect_dir_par(root_fd, at.dev, at.ino, at.mtime_ns, move root_z, stop, workers))
+    v
+}
+
+/// Runs `check` and handles non-directory items; returns `(verdict, true)` when a folder walk is needed.
+priv fn judge_start(move it: Item, home: str) -> (Verdict, bool) needs { leafblower.disk.Sys } {
     let v = Verdict { size: it.size, refused: check(it, home), item: move it }
-    if !(v.refused is .None) { return v }
+    if !(v.refused is .None) { return (v, false) }
     let inside = v.item.path.view_of()[home.len() + 1..]
     v.is_synced = is_at_or_above(b"Library/Mobile Documents", inside) || is_at_or_above(b"Library/CloudStorage", inside)
     v.is_incomplete = (v.item.bits & leafblower.tree.INCOMPLETE) != 0
@@ -231,25 +295,218 @@ pub fn judge(move it: Item, home: str, stop: std.sync.Atomic<bool>) -> Verdict n
     if (v.item.bits & leafblower.tree.DIR) == 0 {
         let now = (try leafblower.disk.stat(v.item.path)).ok() ?? leafblower.disk.Stat {}
         v.is_changed = mix(now.mtime_ns.to_u64()) != v.item.print
-        return v
+        return (v, false)
     }
-    // A name that is not text cannot be scanned by path; say what is not known.
-    let .Ok(path) = try std.text.from_utf8_slice(v.item.path) else { v.is_changed = true; return v }
-    let totals = Mutex.new(leafblower.scan.Totals {})
-    defer { let _ = Mutex.into_inner(move totals) }
-    match leafblower.scan.run(path, home, stop, totals) {
-        .Ok(t) => {
-            v.is_changed = fingerprint(t, leafblower.tree.ROOT) != v.item.print
-            v.is_incomplete = t.node(leafblower.tree.ROOT).has(leafblower.tree.INCOMPLETE)
-            for i in 1..t.len() {
-                let id = i.to_u32()
-                if t.node(id).has(leafblower.tree.SHARED) { v.is_shared = true }
-                if t.name_bytes(id).eq(b".git") { v.repositories += 1 }
+    (v, true)
+}
+
+priv fn apply_inspect(mut v: Verdict, res: Inspect) {
+    v.is_changed = res.print != v.item.print
+    v.is_incomplete = res.is_incomplete
+    if res.is_shared { v.is_shared = true }
+    v.repositories = res.repositories
+}
+
+@derive(Copy)
+struct Inspect {
+    print: u64 = 0
+    is_incomplete: bool = false
+    is_shared: bool = false
+    repositories: u64 = 0
+}
+
+struct InspectDir {
+    ino: u64
+    entries: u32
+    path: Vec<u8>
+}
+
+struct InspectShared {
+    jobs: std.sync.CachePadded<Mutex<Vec<InspectDir>>>
+    waiting: std.sync.CachePadded<Atomic<u64>>
+    open: std.sync.CachePadded<Atomic<u64>>
+    idle: std.sync.CachePadded<Atomic<u64>>
+}
+
+/// Streams a folder directly over `getattrlistbulk`, computing the exact `fingerprint` sum and
+/// warning flags without allocating `Tree` nodes, names, or a `kind.Table`.
+@overflow(wrap)
+priv fn inspect_dir(
+    root_fd: i32, dev: u32, root_ino: u64, root_mtime_ns: i64, move root_z: Vec<u8>
+    stop: std.sync.Atomic<bool>, mut scratch: JudgeScratch
+) -> Inspect needs { leafblower.disk.Sys } {
+    let out = Inspect { print: mix(root_mtime_ns.to_u64()) }
+    let by_inode = false
+    if root_ino < leafblower.disk.SEALED {
+        if !scratch.has_probed || scratch.probed_dev != dev {
+            scratch.probed_dev = dev
+            scratch.probed_ok = leafblower.scan.opens_by_inode(dev, root_ino)
+            scratch.has_probed = true
+        }
+        by_inode = scratch.probed_ok
+    }
+    let stack: Vec<InspectDir> = []
+    let first_path: Vec<u8> = if by_inode { [] } else { move root_z }
+    inspect_one(root_fd, dev, std.u32.MAX, first_path, by_inode, stop, mut scratch, mut stack, mut out)
+    while (try stack.pop()).ok() is .Some(d) {
+        if stop.load(.Relaxed) { break }
+        if d.path.is_empty() {
+            leafblower.scan.put_inode_path(mut scratch.path, dev, d.ino)
+        } else {
+            scratch.path.clear()
+            scratch.path.push_bytes(d.path)
+        }
+        let fd = match try leafblower.disk.open_dir(scratch.path) {
+            .Ok(fd) => fd
+            .Err(_) => { out.is_incomplete = true; continue }
+        }
+        inspect_one(fd, dev, d.entries, d.path, by_inode, stop, mut scratch, mut stack, mut out)
+    }
+    out
+}
+
+/// Parallel twin of `inspect_dir`: reads the root directory once to seed a shared work-stealing
+/// queue, then streams subdirectories across `workers` threads and sums their wrapping fingerprints.
+@overflow(wrap)
+priv fn inspect_dir_par(
+    root_fd: i32, dev: u32, root_ino: u64, root_mtime_ns: i64, move root_z: Vec<u8>
+    stop: std.sync.Atomic<bool>, workers: u64
+) -> Inspect needs { leafblower.disk.Sys, std.tasks.Tasks } {
+    let out = Inspect { print: mix(root_mtime_ns.to_u64()) }
+    let by_inode = root_ino < leafblower.disk.SEALED && leafblower.scan.opens_by_inode(dev, root_ino)
+    let scratch = JudgeScratch.new()
+    let seed: Vec<InspectDir> = []
+    let first_path: Vec<u8> = if by_inode { [] } else { move root_z }
+    inspect_one(root_fd, dev, std.u32.MAX, first_path, by_inode, stop, mut scratch, mut seed, mut out)
+    if stop.load(.Relaxed) || seed.is_empty() { return out }
+    let seed_len = seed.len()
+    let shared = InspectShared {
+        jobs: std.sync.CachePadded { value: Mutex.new(move seed) }
+        waiting: std.sync.CachePadded { value: Atomic.new(seed_len) }
+        open: std.sync.CachePadded { value: Atomic.new(seed_len) }
+        idle: std.sync.CachePadded { value: Atomic.new(0) }
+    }
+    let parts = std.tasks.run_workers<Inspect>(workers) { _w => inspect_worker(shared, dev, by_inode, stop) }
+    let InspectShared { jobs, waiting: _, open: _, idle: _ } = move shared
+    let _ = Mutex.into_inner(move jobs.value)
+    for p in parts {
+        out.print += p.print
+        if p.is_incomplete { out.is_incomplete = true }
+        if p.is_shared { out.is_shared = true }
+        out.repositories += p.repositories
+    }
+    out
+}
+
+priv fn inspect_worker(shared: InspectShared, dev: u32, by_inode: bool, stop: std.sync.Atomic<bool>) -> Inspect needs { leafblower.disk.Sys, std.tasks.Tasks } {
+    let scratch = JudgeScratch.new()
+    let stack: Vec<InspectDir> = Vec.with_capacity<InspectDir>(64)
+    let out = Inspect {}
+    let is_idle = false
+    loop {
+        if stop.load(.Relaxed) { break }
+        let next: Option<InspectDir> = (try stack.pop()).ok()
+        if next is .None { next = inspect_take(shared, mut stack) }
+        match move next {
+            .Some(d) => {
+                if is_idle { is_idle = false; let _ = shared.idle.value.fetch_sub(1, .Relaxed) }
+                if d.path.is_empty() {
+                    leafblower.scan.put_inode_path(mut scratch.path, dev, d.ino)
+                } else {
+                    scratch.path.clear()
+                    scratch.path.push_bytes(d.path)
+                }
+                let before = stack.len()
+                match try leafblower.disk.open_dir(scratch.path) {
+                    .Ok(fd) => inspect_one(fd, dev, d.entries, d.path, by_inode, stop, mut scratch, mut stack, mut out)
+                    .Err(_) => out.is_incomplete = true
+                }
+                let entered = stack.len() - before
+                if entered > 1 { let _ = shared.open.value.fetch_add(entered - 1, .AcqRel) }
+                inspect_share(mut stack, shared)
+                if entered == 0 { let _ = shared.open.value.fetch_sub(1, .AcqRel) }
+            }
+            .None => {
+                if shared.open.value.load(.Acquire) == 0 { break }
+                if !is_idle { is_idle = true; let _ = shared.idle.value.fetch_add(1, .Relaxed) }
+                try { std.tasks.sleep(std.time.nanos(PAR_IDLE_NS))? } catch { std.tasks.Cancelled { .. } => break }
             }
         }
-        .Err(_) => v.is_incomplete = true
     }
-    v
+    out
+}
+
+priv fn inspect_take(shared: InspectShared, mut stack: Vec<InspectDir>) -> Option<InspectDir> {
+    if shared.waiting.value.load(.Relaxed) == 0 { return .None }
+    shared.jobs.value.with { mut jobs =>
+        let n = jobs.len()
+        let more = if n > 16 { n / 8 } else { 0 }
+        for _i in 0..more {
+            if (try jobs.pop()).ok() is .Some(j) { stack.push(move j) }
+        }
+        let one = (try jobs.pop()).ok()
+        shared.waiting.value.store(jobs.len(), .Relaxed)
+        one
+    }
+}
+
+priv fn inspect_share(mut stack: Vec<InspectDir>, shared: InspectShared) {
+    let idle = shared.idle.value.load(.Relaxed)
+    if idle == 0 || stack.len() < 2 || shared.waiting.value.load(.Relaxed) >= idle { return }
+    shared.jobs.value.with { mut jobs =>
+        for _i in 0..stack.len() / 2 {
+            if (try stack.pop()).ok() is .Some(j) { jobs.push(move j) }
+        }
+        shared.waiting.value.store(jobs.len(), .Relaxed)
+    }
+}
+
+@overflow(wrap)
+priv fn inspect_one(
+    fd: i32, dev: u32, expected: u32, dir_path: Vec<u8>, by_inode: bool
+    stop: std.sync.Atomic<bool>, mut scratch: JudgeScratch, mut stack: Vec<InspectDir>, mut out: Inspect
+) needs { leafblower.disk.Sys } {
+    let seen: u64 = 0
+    loop {
+        if seen >= expected.to_u64() || stop.load(.Relaxed) { break }
+        let n = match try leafblower.disk.read_chunk(fd, mut scratch.chunk.slice_mut(0, JUDGE_CHUNK)) {
+            .Ok(n) => n
+            .Err(_) => { out.is_incomplete = true; 0 }
+        }
+        if n == 0 { break }
+        seen += n
+        let raw = scratch.chunk.view_of()
+        let at: u64 = 0
+        for _i in 0..n {
+            let (entry, next) = leafblower.disk.decode(raw, at)
+            at = next
+            let .Some(e) = entry else { out.is_incomplete = true; continue }
+            if e.failed { out.is_incomplete = true }
+            out.print += mix(e.ino ^ e.mtime_ns.to_u64().rotate_left(32))
+            let name = raw[e.name_at..e.name_at + e.name_len]
+            if name.eq(b".git") { out.repositories += 1 }
+            if e.file_type is .Dir {
+                if !e.is_mount && !e.is_dataless && !e.failed && e.dev == dev {
+                    let sub_path: Vec<u8> = if by_inode { [] } else { join_z(dir_path, name) }
+                    stack.push(InspectDir { ino: e.ino, entries: e.entries, path: move sub_path })
+                }
+            } else {
+                let is_clone = e.clone_id != 0 && e.clone_id != e.ino
+                if (is_clone || e.links > 1) && e.allocated > 0 { out.is_shared = true }
+            }
+        }
+    }
+    leafblower.disk.close_dir(fd)
+}
+
+priv fn join_z(folder: Vec<u8>, name: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(folder.len() + name.len() + 1)
+    let end = folder.len() - 1
+    out.push_bytes(folder.view_of()[..end])
+    if end > 1 || folder[0] != '/' { out.push_byte('/') }
+    out.push_bytes(name)
+    out.push_byte(0)
+    out.into_vec()
 }
 
 /// Something in the bin that can be moved back.

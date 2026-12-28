@@ -84,7 +84,8 @@ fn paint_tiles(a: App, l: Look, tiles: Vec<leafblower.layout.Tile>, dim: Vec<boo
     for i in 0..tiles.len() {
         let tile = tiles[i]
         let r = layer.shift.apply(tile.rect)
-        if r.w < 48.0 || r.h < 18.0 { continue }
+        // Skip tiles outside the map viewport too, especially magnified off-screen tiles during zoom.
+        if r.w < 48.0 || r.h < 18.0 || r.x > m.w || r.y > m.h || r.x + r.w < 0.0 || r.y + r.h < 0.0 { continue }
         // What a filter leaves out keeps its name, quietly, and nothing else.
         let is_dim = i < dim.len() && dim[i]
         match tile.shape {
@@ -125,6 +126,7 @@ fn paint_tiles(a: App, l: Look, tiles: Vec<leafblower.layout.Tile>, dim: Vec<boo
 /// Outlines for what is selected and what is under the pointer. Only outlines: a tint would make a
 /// tile look like another kind.
 fn paint_marks(a: App, l: Look, mut v: ui.View<Msg>) {
+    if a.selection.is_empty() && a.hover is .None { return }
     let (ring, seam) = if l.is_dark { (white(1.0), black(0.55)) } else { (rgb(0x111315), white(0.75)) }
     let hover: Option<u32> = if a.hover is .Some(id) { a.tile_near(id) } else { .None }
     for tile in a.tiles {
