@@ -3,13 +3,47 @@ name: CI
 on:
   push:
     branches: [main]
+    # Not for pull requests: they need the result of "build" to merge.
+    paths-ignore: ["**.md", "docs/**", ".agents/**"]
   pull_request:
     branches: [main]
 
 permissions:
   contents: read
 
+# macOS runners are scarce. Don't wait for one to build a commit that is already outdated.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: 0.0.25
+
 jobs:
+  # Linux runners start right away, so mistakes show up while "build" still waits for a Mac. "build"
+  # checks again, because it is the one that pull requests need to merge.
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - &install
+        name: Install Blood
+        run: |
+          # The installer checks the toolchain against the release's SHA-256 sums.
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/427981f4d5a53da52eaa1f70b75170bd23c2de46/tools/install/install.sh
+          sh install.sh --version "$BLOOD_VERSION"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - &check
+        name: Check
+        run: |
+          blood pkg fetch
+          blood check
+          blood lint
+
   build:
     # The app icon needs Xcode 26.
     runs-on: macos-26
@@ -18,18 +52,21 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install Blood
-        run: |
-          # The installer checks the toolchain against the release's SHA-256 sums.
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/427981f4d5a53da52eaa1f70b75170bd23c2de46/tools/install/install.sh
-          sh install.sh --version 0.0.25
-          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - *install
 
-      - name: Check
-        run: |
-          blood pkg fetch
-          blood check
-          blood lint
+      # Without v1/ws, the store of the package: it is large, and a fresh checkout doesn't reuse it.
+      - uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/blood/k2-std
+            ~/.cache/blood/objs
+            ~/.cache/blood/plan.key
+            ~/.cache/blood/toolchain
+            ~/.cache/blood/v1/bin-id
+            ~/.cache/blood/v1/pkgs
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.lock') }}
+
+      - *check
 
       - name: Test
         run: blood test

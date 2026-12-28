@@ -51,10 +51,11 @@ cp -R "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/"
 cp "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE"
 version=$(sed -n 's/^ *version: "\(.*\)"/\1/p' package.blood)
 sed "s/VERSION/$version/" assets/Info.plist > "$app/Contents/Info.plist"
-xcrun actool assets/Leafblower.icon --compile "$app/Contents/Resources" \
+# Whole paths, because actool hands them to a process that may have been started in another folder.
+xcrun actool "$PWD/assets/Leafblower.icon" --compile "$PWD/$app/Contents/Resources" \
   --app-icon Leafblower --include-all-app-icons \
   --platform macosx --target-device mac --minimum-deployment-target 15.0 \
-  --output-partial-info-plist build/icon-info.plist --errors --warnings > /dev/null
+  --output-partial-info-plist "$PWD/build/icon-info.plist" --errors --warnings > /dev/null
 codesign --force --sign "${CODESIGN_IDENTITY:--}" "$app"
 echo "Built $app"
 
