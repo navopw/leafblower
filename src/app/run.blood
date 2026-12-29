@@ -69,7 +69,8 @@ fn Desk.route(mut d: Desk, ev: ui.engine.HostEvent) -> bool needs { ui.WindowHos
 fn Desk.send(mut d: Desk, move msg: Msg) {
     let sink = ui.dispatch_prepare(mut d.scene)
     let sink2 = on(mut d.app, move msg, move sink)
-    ui.dispatch_commit(mut d.scene, move sink2)
+    ui.dispatch_enqueue(mut d.scene, move sink2)
+    ui.start_refresh_draft(mut d.scene)
     d.scene.invalidate()
 }
 
