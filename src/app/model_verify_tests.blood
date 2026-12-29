@@ -382,22 +382,22 @@ fn play(mut t: std.Tape, mut reach: verify.ReachTracker, move disk: leafblower.t
 }
 
 test "no order of clicks, keys and late answers breaks the app" {
-    verify.simulate("app", .{ seed: 31, trials: 1500 }) { mut t, mut reach =>
-        provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.PoolTasks } {
+        verify.simulate("app", .{ seed: 31, trials: 1500 }) { mut t, mut reach =>
             let is_small = t.bool()
             let disk = if is_small { small_disk() } else { leafblower.tree.Recipe.draw(mut t, 60).tree() }
             let ids = disk.len()
             play(mut t, mut reach, move disk, ids, false, 30)
-        }
-    }.assert_ok()
+        }.assert_ok()
+    }
 }
 
 test "a list that waits for the next frame never offers the rows from before" {
-    verify.simulate("app on a huge tree", .{ seed: 32, trials: 150 }) { mut t, mut reach =>
-        provide { std.tasks.Tasks.Deterministic } {
+    provide { std.tasks.PoolTasks } {
+        verify.simulate("app on a huge tree", .{ seed: 32, trials: 150 }) { mut t, mut reach =>
             let disk = small_disk()
             let ids = disk.len()
             play(mut t, mut reach, padded(disk), ids, true, 30)
-        }
-    }.assert_ok()
+        }.assert_ok()
+    }
 }
