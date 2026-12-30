@@ -17,7 +17,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  BLOOD_VERSION: 0.0.26
+  BLOOD_VERSION: 0.0.28
 
 jobs:
   # Linux runners start right away, so mistakes show up while "build" still waits for a Mac. "build"
@@ -33,7 +33,7 @@ jobs:
         name: Install Blood
         run: |
           # The installer checks the toolchain against the release's SHA-256 sums.
-          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/5e39bf1df33b6f948a10ad29dc8060682bf0233d/tools/install/install.sh
+          curl -fsSLO https://raw.githubusercontent.com/anomalyco/blood/c3b7430d145ebedb7248e0b92a86780d14c8c211/tools/install/install.sh
           sh install.sh --version "$BLOOD_VERSION"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
